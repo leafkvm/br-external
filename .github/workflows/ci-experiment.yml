@@ -24,11 +24,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prepare disk space and build directories
+      - name: Probe runner disks and choose build storage
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$RUNNER_TOOL_CACHE"
-          mkdir -p "$RUNNER_TEMP/firmware"/{buildroot,output,variants,dl}
-          df -h "$RUNNER_TEMP"
+          {
+            echo '### Runner disk layout'
+            echo '```text'
+            lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+            df -hT / "$RUNNER_TEMP" /mnt
+            docker info --format 'Docker root directory: {{.DockerRootDir}}'
+
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$RUNNER_TOOL_CACHE"
+
+            build_dir="$RUNNER_TEMP/firmware"
+            if mountpoint -q /mnt; then
+              available_bytes() {
+                df -B1 --output=avail "$1" | tail -n 1
+              }
+              if (( $(available_bytes /mnt) > $(available_bytes "$RUNNER_TEMP") )); then
+                build_dir="/mnt/leafkvm-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+                sudo install -d -o "$(id -u)" -g "$(id -g)" "$build_dir"
+              fi
+            fi
+            mkdir -p "$build_dir"/{buildroot,output,variants,dl}
+            echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+            echo "Build directory: $build_dir"
+            df -hT / "$build_dir" /mnt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build both production firmware variants
         run: |
@@ -38,7 +60,7 @@ jobs:
             -e BR2_DL_DIR=/work/dl \
             -e BUILDROOT_REF \
             -v "$GITHUB_WORKSPACE":/work/br-external:ro \
-            -v "$RUNNER_TEMP/firmware":/work \
+            -v "$BUILD_DIR":/work \
             -w /work/buildroot \
             "$BUILD_IMAGE" \
             bash -eu -o pipefail -c '
@@ -47,12 +69,18 @@ jobs:
               bash /work/br-external/scripts/build-variants.sh /work/output /work/variants
             '
 
+      - name: Report build disk usage
+        if: always() && env.BUILD_DIR != ''
+        run: |
+          df -hT / "$BUILD_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh "$BUILD_DIR"/* | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Save Buildroot logs
-        if: always()
+        if: always() && env.BUILD_DIR != ''
         uses: actions/upload-artifact@v4
         with:
           name: buildroot-logs
-          path: ${{ runner.temp }}/firmware/variants/*/build.log
+          path: ${{ env.BUILD_DIR }}/variants/*/build.log
           if-no-files-found: ignore
           retention-days: 7
 
@@ -61,9 +89,9 @@ jobs:
         with:
           name: leafkvm-firmware
           path: |
-            ${{ runner.temp }}/firmware/variants/*/rootfs.erofs
-            ${{ runner.temp }}/firmware/variants/*/rootfs.ext4
-            ${{ runner.temp }}/firmware/variants/*/.config
+            ${{ env.BUILD_DIR }}/variants/*/rootfs.erofs
+            ${{ env.BUILD_DIR }}/variants/*/rootfs.ext4
+            ${{ env.BUILD_DIR }}/variants/*/.config
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
