@@ -1,0 +1,58 @@
+#!/bin/sh
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Please run as root"
+    exit 1
+fi
+
+TARGET="$1"
+
+if [ -z "$TARGET" ]; then
+    echo "Usage: $0 <partition_path>"
+    echo "Example: $0 /dev/sda1"
+    exit 1
+fi
+
+# Check if parted exists
+if ! command -v parted >/dev/null 2>&1; then
+    echo "Error: 'parted' is not installed or not in PATH."
+    exit 1
+fi
+
+# 1. Get info using lsblk
+# -d: No dependencies (prevents tree view)
+# -n: No headings
+# -o: Output columns
+# tr -d ' ': Cleans up any potential padding whitespace from lsblk
+PARENT_NAME=$(lsblk -dno PKNAME "$TARGET" 2>/dev/null | tr -d ' ')
+PART_NUM=$(lsblk -dno PARTN "$TARGET" 2>/dev/null | tr -d ' ')
+
+# 2. Validation
+# If lsblk fails (e.g. busybox version doesn't support PKNAME), vars will be empty
+if [ -z "$PARENT_NAME" ] || [ -z "$PART_NUM" ]; then
+    echo "Error: Could not determine disk info."
+    echo "Ensure your 'lsblk' supports -o PKNAME,PARTN options."
+    exit 1
+fi
+
+PARENT_DISK="/dev/$PARENT_NAME"
+
+echo "Target: $TARGET"
+echo "Disk:   $PARENT_DISK"
+echo "Part #: $PART_NUM"
+
+# 3. Resize using parted
+# -s: Script mode (no prompts)
+parted -s "$PARENT_DISK" resizepart "$PART_NUM" 100%
+
+# Capture exit status
+STATUS=$?
+
+if [ $STATUS -eq 0 ]; then
+    echo "Success: Partition table updated."
+    partprobe "$PARENT_DISK"
+    udevadm settle
+else
+    echo "Error: Parted failed."
+    exit 1
+fi

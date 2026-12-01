@@ -1,0 +1,31 @@
+[Unit]
+Description=LeafKVM Server
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/bin/leafkvm-server
+Type=notify
+TimeoutStartSec=30
+
+# The web UI and the API share these two listeners. The daemon's own
+# defaults are the unprivileged 8080/8443 so it can run on a developer's
+# PC; on the device it takes the real ports, which it can bind because it
+# runs as root (it drops only CAP_DAC_OVERRIDE, not CAP_NET_BIND_SERVICE).
+# HTTPS additionally needs a certificate: the listener stays down until
+# the configured TLS mode yields one.
+Environment=LEAFKVM_HTTP_BIND=0.0.0.0:80
+Environment=LEAFKVM_HTTPS_BIND=0.0.0.0:443
+# Where the leafkvm-frontend package installs the built UI. Without this
+# the daemon serves the API and 404s everything else.
+Environment=LEAFKVM_FRONTEND_DIR=/usr/share/leafkvm-frontend
+
+# The hard cap contains an OOM kill to this service on the 447 MB device
+# (steady state is ~160 MB); it then restarts, within the start limit above.
+MemoryHigh=350M
+MemoryMax=400M
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

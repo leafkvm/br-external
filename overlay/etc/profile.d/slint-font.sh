@@ -1,0 +1,1 @@
+export SLINT_FONT_PATH=/usr/share/fonts

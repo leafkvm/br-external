@@ -1,0 +1,2 @@
+# tar -z (the VPN installer extracts .tgz releases without a gzip pipe)
+CONFIG_FEATURE_SEAMLESS_GZ=y

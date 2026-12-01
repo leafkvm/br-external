@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leafkvm <i@kvm.rs>
+Date: Sat, 8 Aug 2026 12:50:16 +0800
+Subject: [PATCH 2/2] rtw88: sdio: aggregate TX transfers
+
+rtw_sdio_tx_write() issued one CMD53 per frame. On the RTL8821CS every
+transfer pays the SDIO command and block-padding overhead, so a busy TX
+queue spent most of its time in bus turnaround rather than moving
+payload, and throughput plateaued well below what the link could carry.
+
+Chain queued skbs into a single burst instead: frames are copied 8-byte
+aligned into one buffer of at most RTW_SDIO_MAX_XMITBUF_SZ (20 KiB),
+holding at most RTW_SDIO_MAX_TX_AGG_NUM (32) frames, and the count is
+written into the head descriptor's DMA_TXAGG_NUM field so the hardware
+unpacks them. Each frame of a burst occupies one entry of the AC
+transfer queue (OQT), so the burst is further capped at ac_oqt_free - 1
+entries and at the free TX page count; when either is short, or the
+buffer cannot be allocated, the code degrades to the previous
+one-frame-per-transfer path.
+
+Upstream status: not submitted.
+
+Signed-off-by: leafkvm <i@kvm.rs>
+---
+ sdio.c | 189 +++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ sdio.h |   8 +++
+ 2 files changed, 184 insertions(+), 13 deletions(-)
+
+diff --git a/sdio.c b/sdio.c
+index 324921f..d84ca60 100644
+--- a/sdio.c
++++ b/sdio.c
+@@ -548,10 +548,13 @@ static int rtw_sdio_read_port(struct rtw_dev *rtwdev, u8 *buf, size_t count)
+ 	return ret;
+ }
+ 
+-static int rtw_sdio_check_free_txpg(struct rtw_dev *rtwdev, u8 queue,
+-				    size_t count)
++static int rtw_sdio_get_free_txpg(struct rtw_dev *rtwdev, u8 queue,
++				  u8 *ac_oqt_free)
+ {
+-	unsigned int pages_free, pages_needed;
++	unsigned int pages_free;
++
++	if (ac_oqt_free)
++		*ac_oqt_free = 0;
+ 
+ 	if (rtw_chip_wcpu_8051(rtwdev)) {
+ 		u32 free_txpg;
+@@ -618,8 +621,27 @@ static int rtw_sdio_check_free_txpg(struct rtw_dev *rtwdev, u8 queue,
+ 
+ 		/* add the pages from the public queue */
+ 		pages_free += (free_txpg[1] >> 16) & 0xfff;
++
++		/* Bits 23:16 of the third word hold the number of free
++		 * entries in the AC queue transfer queue (OQT)
++		 */
++		if (ac_oqt_free)
++			*ac_oqt_free = (free_txpg[2] >> 16) & 0xff;
+ 	}
+ 
++	return pages_free;
++}
++
++static int rtw_sdio_check_free_txpg(struct rtw_dev *rtwdev, u8 queue,
++				    size_t count)
++{
++	unsigned int pages_needed;
++	int pages_free;
++
++	pages_free = rtw_sdio_get_free_txpg(rtwdev, queue, NULL);
++	if (pages_free < 0)
++		return pages_free;
++
+ 	pages_needed = DIV_ROUND_UP(count, rtwdev->chip->page_size);
+ 
+ 	if (pages_needed > pages_free) {
+@@ -632,8 +654,8 @@ static int rtw_sdio_check_free_txpg(struct rtw_dev *rtwdev, u8 queue,
+ 	return 0;
+ }
+ 
+-static int rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
+-			       enum rtw_tx_queue_type queue)
++static int __rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
++				 enum rtw_tx_queue_type queue)
+ {
+ 	struct rtw_sdio *rtwsdio = (struct rtw_sdio *)rtwdev->priv;
+ 	bool bus_claim;
+@@ -647,10 +669,6 @@ static int rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
+ 
+ 	txsize = sdio_align_size(rtwsdio->sdio_func, skb->len);
+ 
+-	ret = rtw_sdio_check_free_txpg(rtwdev, queue, txsize);
+-	if (ret)
+-		return ret;
+-
+ 	if (!IS_ALIGNED((unsigned long)skb->data, RTW_SDIO_DATA_PTR_ALIGN))
+ 		rtw_warn(rtwdev, "Got unaligned SKB in %s() for queue %u\n",
+ 			 __func__, queue);
+@@ -673,6 +691,22 @@ static int rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
+ 	return ret;
+ }
+ 
++static int rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
++			       enum rtw_tx_queue_type queue)
++{
++	struct rtw_sdio *rtwsdio = (struct rtw_sdio *)rtwdev->priv;
++	size_t txsize;
++	int ret;
++
++	txsize = sdio_align_size(rtwsdio->sdio_func, skb->len);
++
++	ret = rtw_sdio_check_free_txpg(rtwdev, queue, txsize);
++	if (ret)
++		return ret;
++
++	return __rtw_sdio_write_port(rtwdev, skb, queue);
++}
++
+ static void rtw_sdio_init(struct rtw_dev *rtwdev)
+ {
+ 	struct rtw_sdio *rtwsdio = (struct rtw_sdio *)rtwdev->priv;
+@@ -1228,6 +1262,121 @@ static void rtw_sdio_indicate_tx_status(struct rtw_dev *rtwdev,
+ 	ieee80211_tx_status_irqsafe(hw, skb);
+ }
+ 
++static void rtw_sdio_tx_fill_agg_num(struct rtw_dev *rtwdev,
++				     struct sk_buff *skb, u8 agg_num)
++{
++	struct rtw_tx_desc *tx_desc = (struct rtw_tx_desc *)skb->data;
++	struct rtw_tx_pkt_info pkt_info = {};
++
++	le32p_replace_bits(&tx_desc->w7, agg_num, RTW_TX_DESC_W7_DMA_TXAGG_NUM);
++
++	pkt_info.pkt_offset = le32_get_bits(tx_desc->w1,
++					    RTW_TX_DESC_W1_PKT_OFFSET);
++	rtw_tx_fill_txdesc_checksum(rtwdev, &pkt_info, tx_desc);
++}
++
++static void rtw_sdio_tx_agg_skb(struct rtw_dev *rtwdev,
++				enum rtw_tx_queue_type queue,
++				struct sk_buff *skb_first)
++{
++	struct rtw_sdio *rtwsdio = (struct rtw_sdio *)rtwdev->priv;
++	struct sk_buff_head *list = &rtwsdio->tx_queue[queue];
++	u32 page_size = rtwdev->chip->page_size;
++	unsigned int pages, pages_iter;
++	struct sk_buff *skb_head, *skb_iter;
++	struct sk_buff_head ack_queue;
++	unsigned int align_next = 0;
++	u8 agg_num = 0, max_agg_num;
++	unsigned long flags;
++	int pages_free, ret;
++	u8 ac_oqt_free;
++
++	__skb_queue_head_init(&ack_queue);
++
++	pages_free = rtw_sdio_get_free_txpg(rtwdev, queue, &ac_oqt_free);
++	if (pages_free < 0) {
++		skb_queue_head(list, skb_first);
++		return;
++	}
++
++	pages = DIV_ROUND_UP(sdio_align_size(rtwsdio->sdio_func,
++					     skb_first->len), page_size);
++	if (pages > pages_free) {
++		rtw_dbg(rtwdev, RTW_DBG_SDIO,
++			"Not enough free pages (%u needed, %u free) in queue %u\n",
++			pages, pages_free, queue);
++		skb_queue_head(list, skb_first);
++		return;
++	}
++
++	/* The TX DMA engine moves each frame of the burst into one entry
++	 * of the AC queue transfer queue (OQT), so a burst must be
++	 * strictly smaller than the number of free OQT entries.
++	 */
++	if (ac_oqt_free >= 2)
++		max_agg_num = min_t(u8, RTW_SDIO_MAX_TX_AGG_NUM,
++				    ac_oqt_free - 1);
++	else
++		max_agg_num = 1;
++
++	skb_head = dev_alloc_skb(RTW_SDIO_MAX_XMITBUF_SZ);
++	if (!skb_head) {
++		skb_head = skb_first;
++		__skb_queue_tail(&ack_queue, skb_first);
++		goto queue;
++	}
++
++	skb_iter = skb_first;
++
++	while (skb_iter) {
++		skb_put(skb_head, align_next);
++		skb_put_data(skb_head, skb_iter->data, skb_iter->len);
++
++		align_next = ALIGN(skb_iter->len, RTW_SDIO_DATA_PTR_ALIGN) -
++			     skb_iter->len;
++
++		agg_num++;
++		__skb_queue_tail(&ack_queue, skb_iter);
++
++		skb_iter = NULL;
++		if (agg_num < max_agg_num)
++			skb_iter = skb_dequeue(list);
++
++		if (!skb_iter)
++			break;
++
++		pages_iter = DIV_ROUND_UP(skb_iter->len, page_size);
++
++		if (pages + pages_iter > pages_free ||
++		    ALIGN(skb_head->len, RTW_SDIO_DATA_PTR_ALIGN) +
++		    skb_iter->len > RTW_SDIO_MAX_XMITBUF_SZ) {
++			skb_queue_head(list, skb_iter);
++			break;
++		}
++
++		pages += pages_iter;
++	}
++
++	if (agg_num > 1)
++		rtw_sdio_tx_fill_agg_num(rtwdev, skb_head, agg_num);
++
++queue:
++	ret = __rtw_sdio_write_port(rtwdev, skb_head, queue);
++
++	if (skb_head != skb_first)
++		dev_kfree_skb_any(skb_head);
++
++	if (ret) {
++		spin_lock_irqsave(&list->lock, flags);
++		skb_queue_splice(&ack_queue, list);
++		spin_unlock_irqrestore(&list->lock, flags);
++		return;
++	}
++
++	while ((skb_iter = __skb_dequeue(&ack_queue)))
++		rtw_sdio_indicate_tx_status(rtwdev, skb_iter);
++}
++
+ static void rtw_sdio_process_tx_queue(struct rtw_dev *rtwdev,
+ 				      enum rtw_tx_queue_type queue)
+ {
+@@ -1239,13 +1388,27 @@ static void rtw_sdio_process_tx_queue(struct rtw_dev *rtwdev,
+ 	if (!skb)
+ 		return;
+ 
+-	ret = rtw_sdio_write_port(rtwdev, skb, queue);
+-	if (ret) {
+-		skb_queue_head(&rtwsdio->tx_queue[queue], skb);
++	/* Aggregation requires the TX DMA engine to parse the length of
++	 * each buffered frame from its TX descriptor, which only the
++	 * RTW_WCPU_3081 based chips support. Following the vendor
++	 * drivers, only frames of the four AC queues are aggregated -
++	 * bursts to the non-AC queue transfer queue (OQT) require it to
++	 * be fully drained first, and blocking the high or management
++	 * queue causes protocol issues.
++	 */
++	if (queue > RTW_TX_QUEUE_VO || rtw_chip_wcpu_8051(rtwdev) ||
++	    skb_queue_empty(&rtwsdio->tx_queue[queue])) {
++		ret = rtw_sdio_write_port(rtwdev, skb, queue);
++		if (ret) {
++			skb_queue_head(&rtwsdio->tx_queue[queue], skb);
++			return;
++		}
++
++		rtw_sdio_indicate_tx_status(rtwdev, skb);
+ 		return;
+ 	}
+ 
+-	rtw_sdio_indicate_tx_status(rtwdev, skb);
++	rtw_sdio_tx_agg_skb(rtwdev, queue, skb);
+ }
+ 
+ static void rtw_sdio_tx_handler(struct work_struct *work)
+diff --git a/sdio.h b/sdio.h
+index 3c659ed..efd0db9 100644
+--- a/sdio.h
++++ b/sdio.h
+@@ -135,6 +135,14 @@
+ 
+ #define RTW_SDIO_DATA_PTR_ALIGN			8
+ 
++/* Bytes we can put into one TX burst (CMD53 write), matching the TX
++ * buffer size used by the vendor SDIO drivers.
++ */
++#define RTW_SDIO_MAX_XMITBUF_SZ			20480
++
++/* The TX DMA queues (OQT) can take at most 32 frames per burst */
++#define RTW_SDIO_MAX_TX_AGG_NUM			32
++
+ struct sdio_func;
+ struct sdio_device_id;
+ 

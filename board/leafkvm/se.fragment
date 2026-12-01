@@ -1,0 +1,2 @@
+# Production variant with on-board storage emulation.
+BR2_LEAFKVM_ONBOARD_STORAGE_EMULATION=y

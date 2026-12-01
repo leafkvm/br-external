@@ -1,0 +1,242 @@
+name: Release Build
+
+on:
+  push:
+    branches: [ci-experiment]
+    tags:
+      # Release tags only: rel-YYYY, where YYYY is the 4-digit version that
+      # ends up in BR2_TARGET_ROOTFS_EXT2_LABEL (lks-0002-YYYYVV).
+      - 'rel-[0-9][0-9][0-9][0-9]'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag/release name (defaults to manual-<UTC timestamp>)'
+        required: false
+        default: ''
+
+env:
+  BUILD_IMAGE: leafkvm/leafkvm:base
+  # Keep the Buildroot release in sync with release-dev.yml.
+  BUILDROOT_REF: '2026.02.3'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref == 'refs/heads/ci-experiment' && 'ci-experiment-build' || 'release-build' }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/ci-experiment' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'push' || !github.event.deleted
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="manual-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+          # Version digits for the rootfs label (lks-0002-YYYYVV). Only rel-YYYY
+          # tags carry a version; manual runs fall back to 0000, matching the
+          # value checked into the defconfigs.
+          case "$tag" in
+            rel-[0-9][0-9][0-9][0-9]) version="${tag#rel-}" ;;
+            rel-*) echo 'Expected rel-XXXX tag' >&2; exit 1 ;;
+            *)                        version="0000" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag (rootfs version $version)"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Probe runner disks and choose build storage
+        run: |
+          {
+            echo '### Runner disk layout'
+            echo '```text'
+            lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+            df -hT / "$RUNNER_TEMP" /mnt
+            docker info --format 'Docker root directory: {{.DockerRootDir}}'
+
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$RUNNER_TOOL_CACHE"
+
+            build_dir="$RUNNER_TEMP/firmware"
+            if mountpoint -q /mnt; then
+              available_bytes() {
+                df -B1 --output=avail "$1" | tail -n 1
+              }
+              if (( $(available_bytes /mnt) > $(available_bytes "$RUNNER_TEMP") )); then
+                build_dir="/mnt/leafkvm-firmware"
+                sudo install -d -o "$(id -u)" -g "$(id -g)" "$build_dir"
+              fi
+            fi
+            mkdir -p "$build_dir"/{buildroot,output,variants,dl}
+            echo "BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
+            echo "Build directory: $build_dir"
+            df -hT / "$build_dir" /mnt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Identify build inputs
+        id: inputs
+        run: |
+          echo "rust=$(cat rust-version)" >> "$GITHUB_OUTPUT"
+          docker pull "$BUILD_IMAGE"
+          echo "image=$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE" | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(grep '^BR2_TOOLCHAIN_EXTERNAL_URL=' configs/kvm_rv1126b_defconfig | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache base source archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/archives/base
+          key: dl-base-v1-${{ env.BUILDROOT_REF }}-rust${{ steps.inputs.outputs.rust }}-${{ hashFiles('configs/*', 'package/**/*.mk', '!package/leafkvm-rs/**', '!package/leafkvm-frontend/**') }}
+
+      - name: Cache Linux source archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/archives/linux
+          key: dl-linux-v1-${{ hashFiles('linux-commit') }}
+
+      - name: Cache controller source archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/archives/controller
+          key: dl-controller-v1-${{ env.BUILDROOT_REF }}-rust${{ steps.inputs.outputs.rust }}-${{ hashFiles('package/leafkvm-rs/**', 'package/leafkvm-frontend/**') }}
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/ccache
+          key: ccache-v1-${{ runner.arch }}-${{ env.BUILDROOT_REF }}-${{ steps.inputs.outputs.toolchain }}-${{ steps.inputs.outputs.image }}-${{ hashFiles('linux-commit', 'configs/**', 'board/**', 'patches/**', 'package/**', '!package/leafkvm-rs/**', '!package/leafkvm-frontend/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.arch }}-${{ env.BUILDROOT_REF }}-${{ steps.inputs.outputs.toolchain }}-${{ steps.inputs.outputs.image }}-
+
+      - name: Prepare download directory
+        run: |
+          for group in base linux controller; do
+            mkdir -p "$BUILD_DIR/archives/$group"
+            cp -al "$BUILD_DIR/archives/$group/." "$BUILD_DIR/dl/"
+          done
+
+      - name: Set rootfs label from version
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -eu
+          cfg=configs/kvm_rv1126b_defconfig
+          # Keep the model/major bytes already encoded in the label.
+          grep -Eq '^BR2_TARGET_ROOTFS_EXT2_LABEL="lks-[0-9a-fA-F]{4}-[0-9]{4}[a-z]{2}"$' "$cfg"
+          sed -i -E "s|^(BR2_TARGET_ROOTFS_EXT2_LABEL=\"lks-[0-9a-fA-F]{4}-)[0-9]{4}([a-z]{2}\")$|\1${VERSION}\2|" "$cfg"
+          grep -n '^BR2_TARGET_ROOTFS_EXT2_LABEL=' "$cfg"
+
+      - name: Build both production firmware variants
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e BR2_DL_DIR=/work/dl \
+            -e BR2_CCACHE_DIR=/work/ccache \
+            -e CCACHE_MAXSIZE=2GiB \
+            -e BUILDROOT_REF \
+            -v "$GITHUB_WORKSPACE":/work/br-external:ro \
+            -v "$BUILD_DIR":/work \
+            -w /work/buildroot \
+            "$BUILD_IMAGE" \
+            bash -eu -o pipefail -c '
+              git clone --depth 1 -b "$BUILDROOT_REF" https://github.com/buildroot/buildroot.git .
+              ./utils/update-rust "$(cat /work/br-external/rust-version)"
+              bash /work/br-external/scripts/build-variants.sh /work/output /work/variants
+              make O=/work/output ccache-stats
+            '
+
+      - name: Stage completed downloads for caching
+        working-directory: ${{ env.BUILD_DIR }}/dl
+        run: |
+          while IFS= read -r -d '' archive; do
+            case "$archive" in
+              ./linux/*) group=linux ;;
+              ./leafkvm-rs/*|./leafkvm-frontend/*) group=controller ;;
+              *) group=base ;;
+            esac
+            cp -ln --parents "$archive" "$BUILD_DIR/archives/$group/"
+          done < <(find . -mindepth 2 -maxdepth 2 -type f ! -path './br-cargo-home/*' \
+            ! -name '.*' ! -name git.readme -print0)
+
+      - name: Report build disk usage
+        if: always() && env.BUILD_DIR != ''
+        run: |
+          df -hT / "$BUILD_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh "$BUILD_DIR"/* | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Buildroot logs
+        if: always() && env.BUILD_DIR != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-logs
+          path: ${{ env.BUILD_DIR }}/variants/*/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      - name: Save firmware images and resolved configs
+        uses: actions/upload-artifact@v4
+        with:
+          name: leafkvm-firmware
+          path: |
+            ${{ env.BUILD_DIR }}/variants/*/rootfs.erofs
+            ${{ env.BUILD_DIR }}/variants/*/rootfs.ext4
+            ${{ env.BUILD_DIR }}/variants/*/.config
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  upload_oss:
+    name: Upload OSS images
+    needs: build
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/rel-')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download paired firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: leafkvm-firmware
+          path: ${{ runner.temp }}/variants
+
+      - name: Checkout upload scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python for OSS publishing
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Publish paired production firmware to OSS
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          OSS_IMAGES_DIR: ${{ runner.temp }}/variants
+          OSS_REGION: ${{ vars.OSS_REGION }}
+          OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          LEAFKVM_TOOLS_VENV: ${{ runner.temp }}/oss-venv
+        run: |
+          set -eu
+          bash scripts/setup-venv.sh
+          "$LEAFKVM_TOOLS_VENV/bin/python" scripts/upload-release.py \
+            --tag "$RELEASE_TAG" --images-dir "$OSS_IMAGES_DIR"

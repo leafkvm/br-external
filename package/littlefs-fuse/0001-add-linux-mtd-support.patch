@@ -1,0 +1,314 @@
+diff --git a/README.md b/README.md
+index 1a8962e..a127f65 100644
+--- a/README.md
++++ b/README.md
+@@ -78,6 +78,32 @@ umount mount
+ sudo losetup -d /dev/loop0
+ ```
+ 
++## Usage on raw flash (Linux MTD)
++
++littlefs-fuse can also run directly on top of a raw flash partition through
++an MTD character device (`/dev/mtdX`). This is the preferred way to use
++littlefs on real flash: unlike `/dev/mtdblockX`, the character device gives
++littlefs real erase control (`MEMERASE`), which preserves littlefs's
++power-loss guarantees and wear-leveling behavior.
++
++MTD devices are detected automatically, and geometry is taken from the
++driver (`MEMGETINFO`): `block_size` defaults to the eraseblock size,
++`prog_size` to the program page size, and `block_count` to the partition
++size. On NAND, bad blocks are skipped and blocks that fail to program or
++erase are marked bad and relocated by littlefs.
++
++``` bash
++cat /proc/mtd                # find your partition
++./lfs --format /dev/mtd2     # erases the partition!
++mkdir mount
++./lfs /dev/mtd2 mount
++```
++
++Note that `block_size` must match whatever other littlefs drivers
++(bootloaders, bare-metal firmware) use on the same partition, and must be a
++multiple of the eraseblock size. Do not use `/dev/mtdblockX` for writable
++mounts, its in-kernel eraseblock cache is not power-loss safe.
++
+ ## Usage on FreeBSD
+ 
+ littlefs-fuse requires FUSE version 2.6 or higher, you can find your FUSE
+diff --git a/lfs_fuse_bd.c b/lfs_fuse_bd.c
+index 588b535..35672b3 100644
+--- a/lfs_fuse_bd.c
++++ b/lfs_fuse_bd.c
+@@ -11,10 +11,16 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <stdint.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdbool.h>
+ #include <assert.h>
++#include <sys/stat.h>
+ #if !defined(__FreeBSD__)
+ #include <sys/ioctl.h>
+ #include <linux/fs.h>
++#include <mtd/mtd-user.h>
+ #elif defined(__FreeBSD__)
+ #define BLKSSZGET DIOCGSECTORSIZE
+ #define BLKGETSIZE DIOCGMEDIASIZE
+@@ -22,20 +28,95 @@
+ #endif
+ 
+ 
++// Backing device state, block device or mtd character device
++struct lfs_fuse_bd {
++    int fd;
++    // mtd devices get real erases and bad-block handling
++    bool mtd;
++    // bad-block ioctls only apply to nand
++    bool nand;
++};
++
+ // Block device wrapper for user-space block devices
+ int lfs_fuse_bd_create(struct lfs_config *cfg, const char *path) {
+     int fd = open(path, O_RDWR);
+     if (fd < 0) {
+         return -errno;
+     }
+-    cfg->context = (void*)(intptr_t)fd;
++
++    struct lfs_fuse_bd *bd = malloc(sizeof(struct lfs_fuse_bd));
++    if (!bd) {
++        close(fd);
++        return -ENOMEM;
++    }
++    bd->fd = fd;
++    bd->mtd = false;
++    bd->nand = false;
++    cfg->context = bd;
++
++#if !defined(__FreeBSD__)
++    // an mtd character device? if so geometry comes from MEMGETINFO and
++    // erases are real
++    struct stat st;
++    struct mtd_info_user mtd;
++    if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
++            ioctl(fd, MEMGETINFO, &mtd) == 0) {
++        bd->mtd = true;
++        bd->nand = (mtd.type == MTD_NANDFLASH || mtd.type == MTD_MLCNANDFLASH);
++
++        if (mtd.type == MTD_MLCNANDFLASH) {
++            fprintf(stderr, "warning: %s is MLC nand, interrupted writes "
++                    "may corrupt previously written pages\n", path);
++        }
++
++        // erase geometry is not negotiable, littlefs blocks must cover
++        // whole eraseblocks
++        if (!cfg->block_size) {
++            cfg->block_size = mtd.erasesize;
++        } else if (cfg->block_size % mtd.erasesize != 0) {
++            fprintf(stderr, "block_size %"PRIu32" not a multiple of "
++                    "mtd erasesize %"PRIu32"\n",
++                    cfg->block_size, mtd.erasesize);
++            lfs_fuse_bd_destroy(cfg);
++            return -EINVAL;
++        }
++
++        if (!cfg->block_count) {
++            cfg->block_count = mtd.size / cfg->block_size;
++        }
++
++        // writes must land on program-page boundaries, reads can be
++        // arbitrary through the mtd character device
++        if (!cfg->prog_size) {
++            cfg->prog_size = mtd.writesize;
++        } else if (cfg->prog_size % mtd.writesize != 0) {
++            fprintf(stderr, "prog_size %"PRIu32" not a multiple of "
++                    "mtd writesize %"PRIu32"\n",
++                    cfg->prog_size, mtd.writesize);
++            lfs_fuse_bd_destroy(cfg);
++            return -EINVAL;
++        }
++
++        if (!cfg->read_size) {
++            cfg->read_size = 1;
++        }
++
++        cfg->read  = lfs_fuse_bd_read;
++        cfg->prog  = lfs_fuse_bd_prog;
++        cfg->erase = lfs_fuse_bd_erase;
++        cfg->sync  = lfs_fuse_bd_sync;
++        return 0;
++    }
++#endif
+ 
+     // get sector size
+     if (!cfg->block_size) {
+         long ssize;
+         int err = ioctl(fd, BLKSSZGET, &ssize);
+         if (err) {
+-            return -errno;
++            int errno_ = -errno;
++            lfs_fuse_bd_destroy(cfg);
++            return errno_;
+         }
+         cfg->block_size = ssize;
+     }
+@@ -45,7 +126,9 @@ int lfs_fuse_bd_create(struct lfs_config *cfg, const char *path) {
+         uint64_t size;
+         int err = ioctl(fd, BLKGETSIZE64, &size);
+         if (err) {
+-            return -errno;
++            int errno_ = -errno;
++            lfs_fuse_bd_destroy(cfg);
++            return errno_;
+         }
+         cfg->block_count = size / cfg->block_size;
+     }
+@@ -60,27 +143,23 @@ int lfs_fuse_bd_create(struct lfs_config *cfg, const char *path) {
+ }
+ 
+ void lfs_fuse_bd_destroy(const struct lfs_config *cfg) {
+-    int fd = (intptr_t)cfg->context;
+-    close(fd);
++    struct lfs_fuse_bd *bd = cfg->context;
++    close(bd->fd);
++    free(bd);
+ }
+ 
+ int lfs_fuse_bd_read(const struct lfs_config *cfg, lfs_block_t block,
+         lfs_off_t off, void *buffer, lfs_size_t size) {
+-    int fd = (intptr_t)cfg->context;
++    struct lfs_fuse_bd *bd = cfg->context;
+     uint8_t *buffer_ = buffer;
+ 
+     // check if read is valid
+     assert(block < cfg->block_count);
+ 
+-    // go to block
+-    off_t err = lseek(fd, (off_t)block*cfg->block_size + (off_t)off, SEEK_SET);
+-    if (err < 0) {
+-        return -errno;
+-    }
+-
+     // read block
++    off_t pos = (off_t)block*cfg->block_size + (off_t)off;
+     while (size > 0) {
+-        ssize_t res = read(fd, buffer_, (size_t)size);
++        ssize_t res = pread(bd->fd, buffer_, (size_t)size, pos);
+         if (res < 0) {
+             return -errno;
+         } else if (res == 0) {
+@@ -88,6 +167,7 @@ int lfs_fuse_bd_read(const struct lfs_config *cfg, lfs_block_t block,
+         }
+ 
+         buffer_ += res;
++        pos += res;
+         size -= res;
+     }
+ 
+@@ -96,26 +176,33 @@ int lfs_fuse_bd_read(const struct lfs_config *cfg, lfs_block_t block,
+ 
+ int lfs_fuse_bd_prog(const struct lfs_config *cfg, lfs_block_t block,
+         lfs_off_t off, const void *buffer, lfs_size_t size) {
+-    int fd = (intptr_t)cfg->context;
++    struct lfs_fuse_bd *bd = cfg->context;
+     const uint8_t *buffer_ = buffer;
+ 
+     // check if write is valid
+     assert(block < cfg->block_count);
+ 
+-    // go to block
+-    off_t err = lseek(fd, (off_t)block*cfg->block_size + (off_t)off, SEEK_SET);
+-    if (err < 0) {
+-        return -errno;
+-    }
+-
+     // write block
++    off_t pos = (off_t)block*cfg->block_size + (off_t)off;
+     while (size > 0) {
+-        ssize_t res = write(fd, buffer_, (size_t)size);
++        ssize_t res = pwrite(bd->fd, buffer_, (size_t)size, pos);
+         if (res < 0) {
++            // a failed program on flash means the block has gone bad,
++            // report LFS_ERR_CORRUPT so littlefs relocates
++            if (bd->mtd && errno == EIO) {
++#if !defined(__FreeBSD__)
++                if (bd->nand) {
++                    int64_t bpos = (int64_t)block*cfg->block_size;
++                    ioctl(bd->fd, MEMSETBADBLOCK, &bpos);
++                }
++#endif
++                return LFS_ERR_CORRUPT;
++            }
+             return -errno;
+         }
+ 
+         buffer_ += res;
++        pos += res;
+         size -= res;
+     }
+ 
+@@ -123,14 +210,59 @@ int lfs_fuse_bd_prog(const struct lfs_config *cfg, lfs_block_t block,
+ }
+ 
+ int lfs_fuse_bd_erase(const struct lfs_config *cfg, lfs_block_t block) {
+-    // do nothing
++    struct lfs_fuse_bd *bd = cfg->context;
++
++    // check if erase is valid
++    assert(block < cfg->block_count);
++
++    if (!bd->mtd) {
++        // do nothing, block devices allow overwrite in place
++        return 0;
++    }
++
++#if !defined(__FreeBSD__)
++    // known bad? report LFS_ERR_CORRUPT so littlefs picks another block
++    if (bd->nand) {
++        int64_t bpos = (int64_t)block*cfg->block_size;
++        int res = ioctl(bd->fd, MEMGETBADBLOCK, &bpos);
++        if (res < 0) {
++            return -errno;
++        } else if (res > 0) {
++            return LFS_ERR_CORRUPT;
++        }
++    }
++
++    struct erase_info_user64 erase = {
++        .start = (uint64_t)block*cfg->block_size,
++        .length = cfg->block_size,
++    };
++    int err = ioctl(bd->fd, MEMERASE64, &erase);
++    if (err) {
++        // a failed erase also means the block has gone bad
++        if (errno == EIO) {
++            if (bd->nand) {
++                int64_t bpos = (int64_t)block*cfg->block_size;
++                ioctl(bd->fd, MEMSETBADBLOCK, &bpos);
++            }
++            return LFS_ERR_CORRUPT;
++        }
++        return -errno;
++    }
++#endif
++
+     return 0;
+ }
+ 
+ int lfs_fuse_bd_sync(const struct lfs_config *cfg) {
+-    int fd = (intptr_t)cfg->context;
++    struct lfs_fuse_bd *bd = cfg->context;
++
++    // mtd writes are synchronous, and mtd character devices
++    // don't support fsync
++    if (bd->mtd) {
++        return 0;
++    }
+ 
+-    int err = fsync(fd);
++    int err = fsync(bd->fd);
+     if (err) {
+         return -errno;
+     }

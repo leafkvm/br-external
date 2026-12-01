@@ -1,0 +1,13 @@
+[Unit]
+Description=Format userdata if factory-fresh magic is present
+DefaultDependencies=no
+ConditionPathExists=/dev/disk/by-partlabel/userdata
+Requires=dev-disk-by\x2dpartlabel-userdata.device
+After=dev-disk-by\x2dpartlabel-userdata.device systemd-journald.socket
+Before=userdata.mount
+
+[Service]
+Type=oneshot
+NotifyAccess=all
+RemainAfterExit=yes
+ExecStart=/usr/libexec/userdata-prepare

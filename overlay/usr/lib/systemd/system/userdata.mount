@@ -1,0 +1,15 @@
+[Unit]
+Description=User data mount
+Before=local-fs.target
+Requires=userdata-prepare.service
+After=userdata-prepare.service
+
+[Mount]
+What=/dev/disk/by-partlabel/userdata
+Where=/userdata
+Type=ext4
+ReadWriteOnly=yes
+Options=commit=1
+
+[Install]
+RequiredBy=local-fs.target

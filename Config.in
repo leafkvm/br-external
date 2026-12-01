@@ -1,0 +1,14 @@
+config BR2_LEAFKVM_ONBOARD_STORAGE_EMULATION
+        bool "LeafKVM on-board storage emulation"
+        default y
+        depends on BR2_PACKAGE_LEAFKVM_RS || BR2_PACKAGE_LEAFKVM_FRONTEND
+        help
+          Let virtual media present images kept in the device's own file
+          store to the target, and create blank disk images for it, in
+          the backend, the local GUI and the web frontend. Without it,
+          virtual media only mounts remote (HTTP) images, and the file
+          store holds files only for the user's own management.
+
+          Enabling this in the United States violates patent US9160615B2.
+
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/Config.in"

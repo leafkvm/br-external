@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Prompt the user for confirmation
+echo "WARNING: This script will corrupt /dev/disk/by-partlabel/userdata."
+read -p "Type 'yes' to proceed: " confirmation
+
+# Check if the user typed 'yes'
+if [[ "$confirmation" == "yes" ]]; then
+    umount -f /dev/disk/by-partlabel/userdata
+    echo "Corrupting /dev/disk/by-partlabel/userdata..."
+    # Use dd to write random data to the partition
+    dd if=/dev/urandom of=/dev/disk/by-partlabel/userdata bs=1K count=1000
+    echo "Operation completed."
+else
+    echo "Operation aborted."
+fi

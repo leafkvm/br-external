@@ -1,0 +1,18 @@
+[Unit]
+Description=hostapd
+Before=network.target
+Wants=network.target
+BindsTo=sys-subsystem-net-devices-wlan0.device
+After=sys-subsystem-net-devices-wlan0.device
+ConditionPathExists=/userdata/wlan-config/hostapd.conf
+ConditionPathExists=/sys/class/net/wlan0
+After=wpa_supplicant-userdata.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sleep 0.5
+ExecStart=/sbin/hostapd -i wlan0 /userdata/wlan-config/hostapd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+menu "Packages"
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/leafkvm-rs/Config.in"
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/leafkvm-frontend/Config.in"
+
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/rtw88/Config.in"
+
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/littlefs-fuse/Config.in"
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/librkcrypto/Config.in"
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/tslib-drm/Config.in"
+
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/rockchip-rga/Config.in"
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/rockchip-kmpp/Config.in"
+
+source "$BR2_EXTERNAL_LEAFKVM_PATH/package/hdvideo2csi-bridge/Config.in"
+endmenu

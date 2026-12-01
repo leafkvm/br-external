@@ -1,0 +1,58 @@
+diff --git a/meson.build b/meson.build
+index 8f69bfa..1eef4ba 100644
+--- a/meson.build
++++ b/meson.build
+@@ -24,6 +24,7 @@ librga_srcs = [
+     'core/RockchipRga.cpp',
+     'core/RgaApi.cpp',
+     'core/rga_sync.cpp',
++    'core/rga_gralloc.cpp',
+     'im2d_api/src/im2d_log.cpp',
+     'im2d_api/src/im2d_debugger.cpp',
+     'im2d_api/src/im2d_context.cpp',
+@@ -41,7 +42,7 @@ incdir = include_directories(
+     'core/3rdparty/libdrm/include/drm',
+     'core/3rdparty/android_hal')
+ 
+-librga = shared_library(
++librga_shared = shared_library(
+     'rga',
+     librga_srcs,
+     dependencies : [libthreads_dep],
+@@ -51,7 +52,7 @@ librga = shared_library(
+     install : true,
+ )
+ 
+-librga = static_library(
++librga_static = static_library(
+     'rga',
+     librga_srcs,
+     dependencies : [libthreads_dep],
+@@ -83,7 +84,7 @@ install_headers(
+ )
+ 
+ pkgconfig.generate(
+-    libraries : librga,
++    libraries : librga_shared,
+     filebase : 'librga',
+     name : 'librga',
+     version : meson.project_version(),
+@@ -105,15 +106,14 @@ if librga_demo_option != 'false'
+         'im2d_api',
+         'samples/utils',
+         'samples/utils/allocator/include',
+-        'utils/3rdparty/libdrm/include',
+-        'utils/3rdparty/libdrm/include/libdrm'
++        'core/3rdparty/libdrm/include',
++        'core/3rdparty/libdrm/include/libdrm'
+     )
+-    librga_dep = dependency('librga')
+     executable(
+         'rgaImDemo',
+         demo_src,
+         include_directories : demo_incdir,
+-        dependencies : librga_dep,
++        link_with : librga_shared,
+         cpp_args : ['-Wno-pedantic'],
+         install : true,
+     )

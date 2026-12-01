@@ -1,0 +1,17 @@
+config BR2_PACKAGE_LITTLEFS_FUSE
+	bool "littlefs-fuse"
+	depends on !BR2_STATIC_LIBS # libfuse
+	depends on BR2_TOOLCHAIN_HAS_THREADS # libfuse
+	depends on BR2_USE_MMU # libfuse
+	select BR2_PACKAGE_LIBFUSE
+	help
+	  FUSE wrapper for littlefs, patched to run directly on MTD
+	  character devices (/dev/mtdX) with real erase and bad-block
+	  handling. Mounts the SPI NOR config partition shared with
+	  the bootloader.
+
+	  https://github.com/littlefs-project/littlefs-fuse
+
+comment "littlefs-fuse needs a toolchain w/ threads, dynamic library"
+	depends on BR2_USE_MMU
+	depends on !BR2_TOOLCHAIN_HAS_THREADS || BR2_STATIC_LIBS

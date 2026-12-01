@@ -1,0 +1,15 @@
+[Unit]
+Description=Bind mount persistent timesyncd overrides
+Requires=create-userdata-dirs.service
+After=create-userdata-dirs.service
+Before=systemd-timesyncd.service leafkvm-server.service
+
+[Mount]
+What=/userdata/timesyncd-config
+Where=/etc/systemd/timesyncd.conf.d
+Type=none
+Options=bind
+
+[Install]
+RequiredBy=systemd-timesyncd.service
+RequiredBy=leafkvm-server.service

@@ -1,0 +1,19 @@
+[Unit]
+Description=WPA supplicant daemon
+Before=network.target
+Wants=network.target
+BindsTo=sys-subsystem-net-devices-wlan0.device
+After=sys-subsystem-net-devices-wlan0.device
+ConditionPathExists=/userdata/wlan-config/wpa_supplicant.conf
+ConditionPathExists=/sys/class/net/wlan0
+
+[Service]
+Type=simple
+ExecStart=/sbin/wpa_supplicant -c /userdata/wlan-config/wpa_supplicant.conf -i wlan0
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# On boot, it might be killed by SIGHUP of the initial reload... Restart it with systemd for now.
+RestartForceExitStatus=SIGHUP
+
+[Install]
+WantedBy=multi-user.target

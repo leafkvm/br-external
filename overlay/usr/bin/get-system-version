@@ -1,0 +1,93 @@
+#!/bin/sh
+
+# Report what this box is and what it is running, one KEY=VALUE per
+# line on stdout (human-readable diagnostics go to stderr):
+#
+#   HW_PRODUCT=<decimal>   product series id (0 = LeafKVM)
+#   HW_MAJOR=<decimal>     hardware series major
+#   HW_MINOR=<decimal>     hardware series minor
+#   HW_LABEL=<4 hex>       the XXXX of a rootfs label for this board:
+#                          product id and major, minor excluded
+#   SW_VERSION=<decimal>   the YYYY of the running rootfs label
+#   FIRMWARE_LABEL=<label>  the complete running rootfs volume label
+#
+# The hardware version comes from the Rockchip secure OTP, exposed as a
+# flat nvmem blob. Its first 4-byte word is the model descriptor, burned
+# once during manufacture:
+#
+#   byte 0  product series id (0 = LeafKVM)
+#   byte 1  hardware series major
+#   byte 2  hardware series minor
+#   byte 3  CRC-8 (poly 0x07, init 0xFF) over bytes 0..3
+#
+# The HW_* lines are omitted when no checksum-valid descriptor can be
+# read (no OTP device, short read, unprovisioned all-zero OTP, or a
+# corrupt word): unknown hardware, never a guess. The hardware version
+# is deliberately not taken from the rootfs label, which only says what
+# board the image was built for.
+#
+# The software version comes from the running rootfs volume label,
+# lks-XXXX-YYYY followed by any optional tag. Exit status is 1 when that label cannot
+# be parsed; the HW_* lines are printed first regardless.
+
+set -e
+
+OTP_NVMEM=/sys/bus/nvmem/devices/rockchip-secure-otp0/nvmem
+
+# CRC-8, polynomial 0x07, initial value 0xFF, unreflected. Arguments
+# are the bytes in decimal.
+crc8() {
+    crc=255
+    for b in "$@"; do
+        crc=$(( crc ^ b ))
+        i=0
+        while [ $i -lt 8 ]; do
+            if [ $(( crc & 128 )) -ne 0 ]; then
+                crc=$(( ((crc << 1) ^ 7) & 255 ))
+            else
+                crc=$(( (crc << 1) & 255 ))
+            fi
+            i=$(( i + 1 ))
+        done
+    done
+    echo $crc
+}
+
+# Only the model word, never the whole blob: the rest of the OTP holds
+# the device key.
+if [ -r "$OTP_NVMEM" ]; then
+    WORD=$(od -An -tu1 -N4 "$OTP_NVMEM" 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    set -- $WORD
+    if [ $# -eq 4 ]; then
+        if [ "$(crc8 "$1" "$2" "$3")" -eq "$4" ]; then
+            echo "HW_PRODUCT=$1"
+            echo "HW_MAJOR=$2"
+            echo "HW_MINOR=$3"
+            printf 'HW_LABEL=%02x%02x\n' "$1" "$2"
+        else
+            printf 'Warning: OTP model word %02x %02x %02x %02x fails its checksum, hardware version unknown\n' \
+                "$1" "$2" "$3" "$4" >&2
+        fi
+    else
+        echo "Warning: short read of $OTP_NVMEM, hardware version unknown" >&2
+    fi
+else
+    echo "Warning: cannot read $OTP_NVMEM, hardware version unknown" >&2
+fi
+
+# Find the current root device
+ROOTDEV=$(findmnt -o SOURCE -n /)
+
+# Get the filesystem label for the current root device
+LABEL=$(lsblk -o LABEL -n "$ROOTDEV" | awk '{print $1}')
+
+# The four version digits have fixed positions; tags may contain hyphens.
+if echo "$LABEL" | grep -E '^lks-[0-9a-fA-F]{4}-[0-9]{4}' >/dev/null; then
+    VERSION=$(printf '%s\n' "$LABEL" | cut -c10-13)
+    echo "SW_VERSION=$VERSION"
+    echo "FIRMWARE_LABEL=$LABEL"
+else
+    echo "Error: Invalid label prefix. Expected 'lks-XXXX-YYYY', got '$LABEL'" >&2
+    exit 1
+fi

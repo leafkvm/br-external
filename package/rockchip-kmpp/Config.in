@@ -1,0 +1,41 @@
+config BR2_PACKAGE_ROCKCHIP_KMPP
+	bool "Rockchip KMPP"
+	depends on BR2_LINUX_KERNEL
+	depends on BR2_aarch64 || BR2_arm
+	help
+	  Rockchip Kernel Media Process Platform.
+
+	  Moves the video encoder into the kernel. kmpp.ko provides
+	  /dev/vcodec (encoder channels), /dev/kmpp_objs and
+	  /dev/kmpp_ioctl (shared-memory object IPC), and carries its
+	  own fork of the mpp_service hardware drivers.
+
+	  Userspace opts in per-context via MPP_SET_VENC_INIT_KCFG in
+	  librockchip_mpp; without that call the classic userspace
+	  encoder path is used instead.
+
+	  Requires in the kernel config:
+	    # CONFIG_ROCKCHIP_MPP_SERVICE is not set   (kmpp.ko owns it)
+	    CONFIG_ROCKCHIP_MPP_OSAL=y
+	    CONFIG_ROCKCHIP_DVBM=y
+	    CONFIG_CPU_RV1126B=y                       (selects VEPU511)
+
+	  Leaving CONFIG_ROCKCHIP_MPP_SERVICE=y makes kmpp.ko fail to
+	  load: both it and vmlinux export rockchip_rkvdec2_driver.
+
+if BR2_PACKAGE_ROCKCHIP_KMPP
+
+config BR2_PACKAGE_ROCKCHIP_KMPP_MODULES_LOAD
+	bool "load kmpp at boot"
+	default y
+	help
+	  Install /etc/modules-load.d/kmpp.conf so systemd-modules-load
+	  pulls in kmpp during early boot.
+
+	  Disable this if you load the module from your own init
+	  sequence and need to control the ordering yourself.
+
+endif
+
+comment "rockchip-kmpp needs a Linux kernel to be built"
+	depends on !BR2_LINUX_KERNEL

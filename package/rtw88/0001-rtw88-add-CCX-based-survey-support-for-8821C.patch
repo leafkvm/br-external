@@ -1,0 +1,663 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leafkvm <i@kvm.rs>
+Date: Sat, 8 Aug 2026 02:59:11 +0800
+Subject: [PATCH 1/2] rtw88: add CCX-based survey support for 8821C
+
+mac80211 exposes ->get_survey so userspace (iw survey dump, hostapd ACS)
+can pick a channel by measured noise and busy time. rtw88 never
+implemented it, so ACS on the RTL8821CS had nothing to rank channels by
+and hostapd fell back to picking blind.
+
+Add a survey collector driven by the chip's CCX (Channel Concurrency)
+block: CLM gives clear-channel time and NHM gives the noise histogram
+and the derived noise floor. survey.c arms a CCX measurement per channel
+and accumulates the results into the per-channel survey state that
+main.c keeps; mac80211.c wires ->get_survey to it. 8821C supplies the
+register addresses and the trigger/read sequence in rtw8821c.c.
+
+Upstream status: not submitted.
+
+Signed-off-by: leafkvm <i@kvm.rs>
+---
+ Makefile   |   3 +-
+ mac80211.c |  15 ++++
+ main.c     |  27 +++++++
+ main.h     |  33 ++++++++
+ reg.h      |  27 +++++++
+ rtw8821c.c |  97 +++++++++++++++++++++++
+ survey.c   | 221 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ survey.h   |  29 +++++++
+ 8 files changed, 451 insertions(+), 1 deletion(-)
+ create mode 100644 survey.c
+ create mode 100644 survey.h
+
+diff --git a/Makefile b/Makefile
+index 2a26a06..5dac030 100644
+--- a/Makefile
++++ b/Makefile
+@@ -59,7 +59,8 @@ rtw_core-objs	+= main.o \
+ 		   sec.o \
+ 		   bf.o \
+ 		   regd.o \
+-		   sar.o
++		   sar.o \
++		   survey.o
+ 
+ ifeq ($(CONFIG_PM), y)
+ rtw_core-objs	+= wow.o
+diff --git a/mac80211.c b/mac80211.c
+index 9e583b5..9b5f94f 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -15,6 +15,7 @@
+ #include "wow.h"
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+ #include "sar.h"
++#include "survey.h"
+ #endif
+ 
+ static void rtw_ops_tx(struct ieee80211_hw *hw,
+@@ -732,6 +733,19 @@ static bool rtw_ops_can_aggregate_in_amsdu(struct ieee80211_hw *hw,
+ }
+ #endif
+ 
++static int rtw_ops_get_survey(struct ieee80211_hw *hw, int idx,
++			      struct survey_info *survey)
++{
++	struct rtw_dev *rtwdev = hw->priv;
++	int ret;
++
++	mutex_lock(&rtwdev->mutex);
++	ret = rtw_survey_get(rtwdev, idx, survey);
++	mutex_unlock(&rtwdev->mutex);
++
++	return ret;
++}
++
+ static void rtw_ops_sw_scan_start(struct ieee80211_hw *hw,
+ 				  struct ieee80211_vif *vif,
+ 				  const u8 *mac_addr)
+@@ -1061,6 +1075,7 @@ const struct ieee80211_ops rtw_ops = {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+ 	.can_aggregate_in_amsdu	= rtw_ops_can_aggregate_in_amsdu,
+ #endif
++	.get_survey		= rtw_ops_get_survey,
+ 	.sw_scan_start		= rtw_ops_sw_scan_start,
+ 	.sw_scan_complete	= rtw_ops_sw_scan_complete,
+ 	.mgd_prepare_tx		= rtw_ops_mgd_prepare_tx,
+diff --git a/main.c b/main.c
+index 94b3b62..c66706f 100644
+--- a/main.c
++++ b/main.c
+@@ -20,6 +20,7 @@
+ #include "sar.h"
+ #include "sdio.h"
+ #include "led.h"
++#include "survey.h"
+ 
+ bool rtw_disable_lps_deep_mode;
+ EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
+@@ -285,6 +286,11 @@ static void rtw_watch_dog_work(struct work_struct *work)
+ 
+ 	rtw_phy_dynamic_mechanism(rtwdev);
+ 
++	/* results armed here may be lost to LPS entry below; failed
++	 * windows are simply discarded at the next harvest
++	 */
++	rtw_survey_watchdog(rtwdev);
++
+ 	rtw_hci_dynamic_rx_agg(rtwdev,
+ 			       tx_unicast_mbps >= 1 || rx_unicast_mbps >= 1);
+ 
+@@ -896,8 +902,13 @@ void rtw_set_channel(struct rtw_dev *rtwdev)
+ 	bandwidth = ch_param.bandwidth;
+ 	band = ch_param.center_chan > 14 ? RTW_BAND_5G : RTW_BAND_2G;
+ 
++	/* fold the running measurement into the outgoing channel */
++	rtw_survey_harvest(rtwdev);
++
+ 	rtw_update_channel(rtwdev, center_chan, primary_chan, band, bandwidth);
+ 
++	rtw_survey_retune(rtwdev);
++
+ 	if (rtwdev->scan_info.op_chan)
+ 		rtw_store_op_chan(rtwdev, true);
+ 
+@@ -915,6 +926,9 @@ void rtw_set_channel(struct rtw_dev *rtwdev)
+ 
+ 	rtw_phy_set_tx_power_level(rtwdev, center_chan);
+ 
++	if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
++		rtw_survey_scan_arm(rtwdev);
++
+ 	/* if the channel isn't set for scanning, we will do RF calibration
+ 	 * in ieee80211_ops::mgd_prepare_tx(). Performing the calibration
+ 	 * during scanning on each channel takes too long.
+@@ -1576,6 +1590,8 @@ void rtw_core_scan_start(struct rtw_dev *rtwdev, struct rtw_vif *rtwvif,
+ 	rtw_coex_scan_notify(rtwdev, COEX_SCAN_START);
+ 	rtw_core_fw_scan_notify(rtwdev, true);
+ 
++	rtw_survey_scan_start(rtwdev);
++
+ 	set_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags);
+ 	set_bit(RTW_FLAG_SCANNING, rtwdev->flags);
+ 
+@@ -1591,6 +1607,9 @@ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 	if (!rtwvif)
+ 		return;
+ 
++	/* grab the last scan channel's measurement */
++	rtw_survey_harvest(rtwdev);
++
+ 	rtw_phy_dig_reset(rtwdev);
+ 	clear_bit(RTW_FLAG_SCANNING, rtwdev->flags);
+ 	clear_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags);
+@@ -1643,6 +1662,8 @@ void rtw_core_stop(struct rtw_dev *rtwdev)
+ {
+ 	struct rtw_coex *coex = &rtwdev->coex;
+ 
++	rtw_survey_disarm(rtwdev);
++
+ 	clear_bit(RTW_FLAG_RUNNING, rtwdev->flags);
+ 	clear_bit(RTW_FLAG_FW_RUNNING, rtwdev->flags);
+ 
+@@ -2429,6 +2450,12 @@ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw)
+ 	rtw_set_supported_band(hw, rtwdev->chip);
+ 	SET_IEEE80211_PERM_ADDR(hw, rtwdev->efuse.addr);
+ 
++	ret = rtw_survey_init(rtwdev);
++	if (ret) {
++		rtw_err(rtwdev, "failed to init survey\n");
++		return ret;
++	}
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+ 	hw->wiphy->sar_capa = &rtw_sar_capa;
+ #endif
+diff --git a/main.h b/main.h
+index 3269533..5b20c0b 100644
+--- a/main.h
++++ b/main.h
+@@ -1007,6 +1007,13 @@ struct rtw_regd {
+ 	enum nl80211_dfs_regions dfs_region;
+ };
+ 
++/* one completed CLM/NHM measurement window */
++struct rtw_ccx_result {
++	u32 busy_us;
++	s8 noise;	/* dBm */
++	bool noise_valid;
++};
++
+ struct rtw_chip_ops {
+ 	int (*power_on)(struct rtw_dev *rtwdev);
+ 	void (*power_off)(struct rtw_dev *rtwdev);
+@@ -1037,6 +1044,9 @@ struct rtw_chip_ops {
+ 	void (*efuse_grant)(struct rtw_dev *rtwdev, bool enable);
+ 	void (*set_ampdu_factor)(struct rtw_dev *rtwdev, u8 factor);
+ 	void (*false_alarm_statistics)(struct rtw_dev *rtwdev);
++	void (*ccx_trigger)(struct rtw_dev *rtwdev, u32 period_us);
++	bool (*ccx_result)(struct rtw_dev *rtwdev,
++			   struct rtw_ccx_result *result);
+ 	void (*phy_calibration)(struct rtw_dev *rtwdev);
+ 	void (*dpk_track)(struct rtw_dev *rtwdev);
+ 	void (*cck_pd_set)(struct rtw_dev *rtwdev, u8 level);
+@@ -2209,6 +2219,28 @@ struct rtw_hw_scan_info {
+ 	u8 op_bw;
+ };
+ 
++struct rtw_survey_chan {
++	u64 time_us;
++	u64 busy_us;
++	s8 noise;	/* dBm */
++	bool noise_valid;
++};
++
++struct rtw_survey {
++	/* per-band accumulators, parallel to wiphy->bands[]->channels[] */
++	struct rtw_survey_chan *chan[NUM_NL80211_BANDS];
++
++	/* channel the running measurement window is attributed to */
++	bool armed;
++	u8 armed_chan;
++	enum nl80211_band armed_band;
++	u32 armed_period_us;
++
++	/* channel the radio returns to when it is not off-channel */
++	u8 oper_chan;
++	enum nl80211_band oper_band;
++};
++
+ struct rtw_dev {
+ 	struct ieee80211_hw *hw;
+ 	struct device *dev;
+@@ -2227,6 +2259,7 @@ struct rtw_dev {
+ 	struct rtw_bf_info bf_info;
+ 
+ 	struct rtw_dm_info dm_info;
++	struct rtw_survey survey;
+ 	struct rtw_coex coex;
+ 
+ 	/* ensures exclusive access from mac80211 callbacks */
+diff --git a/reg.h b/reg.h
+index 9aef6e0..536dd0c 100644
+--- a/reg.h
++++ b/reg.h
+@@ -639,6 +639,24 @@
+ #define REG_IQK_COM64		0x0980
+ #define REG_IQK_COM96		0x0984
+ 
++/* CCX environment monitor (CLM/NHM) block, 11AC-series BB */
++#define REG_CCX_PERIOD		0x0990
++#define MASK_CLM_PERIOD		GENMASK(15, 0)
++#define MASK_NHM_PERIOD		GENMASK(31, 16)
++#define REG_CCX_CTRL		0x0994
++#define BIT_CLM_EN		BIT(0)
++#define BIT_NHM_EN		BIT(1)
++#define BIT_CCX_EN		BIT(8)
++#define BIT_NHM_INC_CCA		BIT(9)
++#define BIT_NHM_INC_TXON	BIT(10)
++#define BIT_NHM_DIV_OPT		BIT(11)
++#define MASK_NHM_CFG		GENMASK(11, 8)
++#define MASK_NHM_TH10_TH9	GENMASK(31, 16)
++#define REG_NHM_TH3_TO_TH0	0x0998
++#define REG_NHM_TH7_TO_TH4	0x099c
++#define REG_NHM_TH8		0x09a0
++#define MASK_NHM_TH8		GENMASK(7, 0)
++
+ #define REG_FAS			0x09a4
+ #define REG_RXSB		0x0a00
+ #define BIT_RXSB_ANA_DIV	BIT(15)
+@@ -784,6 +802,15 @@
+ #define REG_CRC_OFDM		0x0f14
+ #define REG_FA_OFDM		0x0f48
+ #define REG_DBGRPT		0x0fa0
++#define REG_CLM_RESULT		0x0fa4
++#define MASK_CLM_RESULT		GENMASK(15, 0)
++#define BIT_CLM_RDY		BIT(16)
++#define REG_NHM_CNT3_TO_CNT0	0x0fa8
++#define REG_NHM_CNT7_TO_CNT4	0x0fac
++#define REG_NHM_CNT11_TO_CNT8	0x0fb0
++#define REG_NHM_DUR		0x0fb4
++#define MASK_NHM_DUR		GENMASK(15, 0)
++#define BIT_NHM_RDY		BIT(16)
+ #define REG_CCA_CCK		0x0fcc
+ 
+ #define REG_SYS_CFG3_8814A	0x1000
+diff --git a/rtw8821c.c b/rtw8821c.c
+index 9f0964d..e11e13f 100644
+--- a/rtw8821c.c
++++ b/rtw8821c.c
+@@ -774,6 +774,101 @@ static void rtw8821c_false_alarm_statistics(struct rtw_dev *rtwdev)
+ 	rtw_write32_clr(rtwdev, REG_CNTRST, BIT(0));
+ }
+ 
++/* NHM bin edges in 0.5 dB steps on the BB power scale; dBm = th / 2 - 110.
++ * These cover -92..-50 dBm, samples above the last edge are real signal.
++ */
++static const u8 rtw8821c_nhm_th[11] = {
++	36, 42, 48, 54, 60, 70, 80, 90, 100, 110, 120
++};
++
++#define RTW8821C_CCX_PERIOD_MAX	65534
++#define RTW8821C_NHM_BIN_NUM	12
++
++static void rtw8821c_ccx_trigger(struct rtw_dev *rtwdev, u32 period_us)
++{
++	const u8 *th = rtw8821c_nhm_th;
++	u32 period;
++
++	period = min_t(u32, period_us / 4, RTW8821C_CCX_PERIOD_MAX);
++
++	/* stop a running measurement so the next 0->1 edge retriggers */
++	rtw_write32_mask(rtwdev, REG_CCX_CTRL, BIT_CLM_EN | BIT_NHM_EN, 0);
++
++	/* ccx_en; NHM measures noise only: CCA and TX-on time excluded */
++	rtw_write32_mask(rtwdev, REG_CCX_CTRL, MASK_NHM_CFG, 0x1);
++
++	rtw_write32(rtwdev, REG_NHM_TH3_TO_TH0,
++		    (u32)th[3] << 24 | th[2] << 16 | th[1] << 8 | th[0]);
++	rtw_write32(rtwdev, REG_NHM_TH7_TO_TH4,
++		    (u32)th[7] << 24 | th[6] << 16 | th[5] << 8 | th[4]);
++	rtw_write32_mask(rtwdev, REG_NHM_TH8, MASK_NHM_TH8, th[8]);
++	rtw_write32_mask(rtwdev, REG_CCX_CTRL, MASK_NHM_TH10_TH9,
++			 (u32)th[10] << 8 | th[9]);
++
++	/* one window for both counters, in 4us units */
++	rtw_write32(rtwdev, REG_CCX_PERIOD, period << 16 | period);
++
++	rtw_write32_mask(rtwdev, REG_CCX_CTRL, BIT_CLM_EN | BIT_NHM_EN, 0x3);
++}
++
++static bool rtw8821c_ccx_result(struct rtw_dev *rtwdev,
++				struct rtw_ccx_result *result)
++{
++	const u8 *th = rtw8821c_nhm_th;
++	u8 bins[RTW8821C_NHM_BIN_NUM];
++	u32 clm, dur, cnt, rpt_sum, noise_sum;
++	u8 wgt;
++	int i;
++
++	/* the ready bits are valid only once the counters are stopped */
++	rtw_write32_mask(rtwdev, REG_CCX_CTRL, BIT_CLM_EN | BIT_NHM_EN, 0);
++
++	clm = rtw_read32(rtwdev, REG_CLM_RESULT);
++	if (!(clm & BIT_CLM_RDY))
++		return false;
++
++	result->busy_us = FIELD_GET(MASK_CLM_RESULT, clm) * 4;
++	result->noise_valid = false;
++
++	dur = rtw_read32(rtwdev, REG_NHM_DUR);
++	if (!(dur & BIT_NHM_RDY))
++		return true;	/* busy time alone is still usable */
++
++	cnt = rtw_read32(rtwdev, REG_NHM_CNT3_TO_CNT0);
++	for (i = 0; i < 4; i++)
++		bins[i] = cnt >> (i * 8);
++	cnt = rtw_read32(rtwdev, REG_NHM_CNT7_TO_CNT4);
++	for (i = 0; i < 4; i++)
++		bins[4 + i] = cnt >> (i * 8);
++	cnt = rtw_read32(rtwdev, REG_NHM_CNT11_TO_CNT8);
++	for (i = 0; i < 4; i++)
++		bins[8 + i] = cnt >> (i * 8);
++
++	/* weighted average over the noise bins; the top bin counts
++	 * samples above the last edge (-50 dBm), i.e. signal, and is
++	 * excluded like the vendor "nhm_noise_pwr" does
++	 */
++	rpt_sum = 0;
++	noise_sum = 0;
++	for (i = 0; i < RTW8821C_NHM_BIN_NUM - 1; i++) {
++		if (i == 0)
++			wgt = th[0] - 2;
++		else
++			wgt = (th[i - 1] + th[i]) >> 1;
++		rpt_sum += bins[i];
++		noise_sum += bins[i] * wgt;
++	}
++
++	/* hardware normalizes the histogram to at most 255 samples */
++	if (rpt_sum == 0 || rpt_sum + bins[RTW8821C_NHM_BIN_NUM - 1] > 255)
++		return true;
++
++	result->noise = (s8)(noise_sum / rpt_sum / 2) - 110;
++	result->noise_valid = true;
++
++	return true;
++}
++
+ static void rtw8821c_do_iqk(struct rtw_dev *rtwdev)
+ {
+ 	static int do_iqk_cnt;
+@@ -1674,6 +1769,8 @@ static const struct rtw_chip_ops rtw8821c_ops = {
+ 	.cfg_ldo25		= rtw8821c_cfg_ldo25,
+ 	.set_ampdu_factor	= NULL,
+ 	.false_alarm_statistics	= rtw8821c_false_alarm_statistics,
++	.ccx_trigger		= rtw8821c_ccx_trigger,
++	.ccx_result		= rtw8821c_ccx_result,
+ 	.phy_calibration	= rtw8821c_phy_calibration,
+ 	.cck_pd_set		= rtw8821c_phy_cck_pd_set,
+ 	.pwr_track		= rtw8821c_pwr_track,
+diff --git a/survey.c b/survey.c
+new file mode 100644
+index 0000000..c1fbb54
+--- /dev/null
++++ b/survey.c
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/* Copyright(c) 2026  Realtek Corporation
++ *
++ * Per-channel survey accumulation backed by the BB channel-load (CLM)
++ * and noise-histogram (NHM) counters. A measurement window is armed
++ * after each channel switch during software scan and once per watchdog
++ * tick on the operating channel; the result is harvested and folded
++ * into the channel the window was armed on before the next retune.
++ */
++
++#include "main.h"
++#include "survey.h"
++
++static struct rtw_survey_chan *rtw_survey_find_chan(struct rtw_dev *rtwdev,
++						    enum nl80211_band band,
++						    u8 hw_ch)
++{
++	struct ieee80211_supported_band *sband = rtwdev->hw->wiphy->bands[band];
++	int i;
++
++	if (!sband || !rtwdev->survey.chan[band])
++		return NULL;
++
++	for (i = 0; i < sband->n_channels; i++)
++		if (sband->channels[i].hw_value == hw_ch)
++			return &rtwdev->survey.chan[band][i];
++
++	return NULL;
++}
++
++static enum nl80211_band rtw_survey_cur_band(struct rtw_dev *rtwdev)
++{
++	return rtwdev->hal.current_band_type == RTW_BAND_2G ?
++	       NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
++}
++
++static void rtw_survey_reset_chan(struct rtw_dev *rtwdev,
++				  enum nl80211_band band, u8 hw_ch)
++{
++	struct rtw_survey_chan *slot = rtw_survey_find_chan(rtwdev, band, hw_ch);
++
++	if (!slot)
++		return;
++
++	slot->time_us = 0;
++	slot->busy_us = 0;
++}
++
++static void rtw_survey_arm(struct rtw_dev *rtwdev, u32 period_us)
++{
++	struct rtw_hal *hal = &rtwdev->hal;
++	struct rtw_survey *survey = &rtwdev->survey;
++
++	if (!rtwdev->chip->ops->ccx_trigger)
++		return;
++
++	rtwdev->chip->ops->ccx_trigger(rtwdev, period_us);
++
++	survey->armed = true;
++	survey->armed_chan = hal->primary_channel;
++	survey->armed_band = rtw_survey_cur_band(rtwdev);
++	survey->armed_period_us = period_us;
++}
++
++void rtw_survey_harvest(struct rtw_dev *rtwdev)
++{
++	struct rtw_survey *survey = &rtwdev->survey;
++	struct rtw_survey_chan *slot;
++	struct rtw_ccx_result result = {};
++
++	if (!survey->armed || !rtwdev->chip->ops->ccx_result)
++		return;
++
++	survey->armed = false;
++
++	/* returns false if the window had not elapsed yet - the channel
++	 * was left early, so there is nothing valid to fold in
++	 */
++	if (!rtwdev->chip->ops->ccx_result(rtwdev, &result))
++		return;
++
++	if (result.busy_us > survey->armed_period_us)
++		return;
++
++	slot = rtw_survey_find_chan(rtwdev, survey->armed_band,
++				    survey->armed_chan);
++	if (!slot)
++		return;
++
++	slot->time_us += survey->armed_period_us;
++	slot->busy_us += result.busy_us;
++	if (result.noise_valid) {
++		slot->noise = result.noise;
++		slot->noise_valid = true;
++	}
++}
++
++/* Called once a retune has landed. An off-channel visit reports only the
++ * most recent dwell, so that user space running a channel selection sees
++ * one independent sample per scan instead of a lifetime average, while
++ * the operating channel keeps accumulating across the excursion.
++ */
++void rtw_survey_retune(struct rtw_dev *rtwdev)
++{
++	struct rtw_survey *survey = &rtwdev->survey;
++	enum nl80211_band band = rtw_survey_cur_band(rtwdev);
++	u8 chan = rtwdev->hal.primary_channel;
++
++	if (chan != survey->oper_chan || band != survey->oper_band)
++		rtw_survey_reset_chan(rtwdev, band, chan);
++
++	/* the scan hops back to the operating channel after it has ended,
++	 * by which time RTW_FLAG_SCANNING is already cleared, so only latch
++	 * the operating channel while no scan is in progress
++	 */
++	if (!test_bit(RTW_FLAG_SCANNING, rtwdev->flags)) {
++		survey->oper_chan = chan;
++		survey->oper_band = band;
++	}
++}
++
++void rtw_survey_scan_start(struct rtw_dev *rtwdev)
++{
++	struct rtw_survey *survey = &rtwdev->survey;
++
++	/* the dwell on the operating channel does not reset it, so drop the
++	 * accumulated counters here to put every channel of the upcoming
++	 * scan on the same footing
++	 */
++	rtw_survey_reset_chan(rtwdev, survey->oper_band, survey->oper_chan);
++}
++
++void rtw_survey_scan_arm(struct rtw_dev *rtwdev)
++{
++	struct ieee80211_channel *chan = rtwdev->hw->conf.chandef.chan;
++	u32 period_us = RTW_SURVEY_SCAN_PERIOD_US;
++
++	if (chan && (chan->flags & IEEE80211_CHAN_NO_IR))
++		period_us = RTW_SURVEY_SCAN_PASSIVE_PERIOD_US;
++
++	rtw_survey_arm(rtwdev, period_us);
++}
++
++void rtw_survey_watchdog(struct rtw_dev *rtwdev)
++{
++	rtw_survey_harvest(rtwdev);
++	rtw_survey_arm(rtwdev, RTW_SURVEY_OP_PERIOD_US);
++}
++
++void rtw_survey_disarm(struct rtw_dev *rtwdev)
++{
++	rtwdev->survey.armed = false;
++}
++
++int rtw_survey_init(struct rtw_dev *rtwdev)
++{
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
++	struct ieee80211_supported_band *sband;
++	enum nl80211_band band;
++
++	if (!rtwdev->chip->ops->ccx_trigger)
++		return 0;
++
++	for (band = 0; band < NUM_NL80211_BANDS; band++) {
++		sband = wiphy->bands[band];
++		if (!sband)
++			continue;
++
++		rtwdev->survey.chan[band] =
++			devm_kcalloc(rtwdev->dev, sband->n_channels,
++				     sizeof(*rtwdev->survey.chan[band]),
++				     GFP_KERNEL);
++		if (!rtwdev->survey.chan[band])
++			return -ENOMEM;
++	}
++
++	return 0;
++}
++
++int rtw_survey_get(struct rtw_dev *rtwdev, int idx,
++		   struct survey_info *survey)
++{
++	struct rtw_hal *hal = &rtwdev->hal;
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
++	struct ieee80211_supported_band *sband;
++	struct rtw_survey_chan *slot;
++	enum nl80211_band band;
++
++	for (band = 0; band < NUM_NL80211_BANDS; band++) {
++		sband = wiphy->bands[band];
++		if (!sband || !rtwdev->survey.chan[band])
++			continue;
++
++		if (idx >= sband->n_channels) {
++			idx -= sband->n_channels;
++			continue;
++		}
++
++		slot = &rtwdev->survey.chan[band][idx];
++		survey->channel = &sband->channels[idx];
++		survey->filled = 0;
++
++		if (slot->time_us) {
++			survey->filled |= SURVEY_INFO_TIME |
++					  SURVEY_INFO_TIME_BUSY;
++			survey->time = div_u64(slot->time_us, 1000);
++			survey->time_busy = div_u64(slot->busy_us, 1000);
++		}
++		if (slot->noise_valid) {
++			survey->filled |= SURVEY_INFO_NOISE_DBM;
++			survey->noise = slot->noise;
++		}
++		if (survey->channel->hw_value == hal->primary_channel &&
++		    !test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
++			survey->filled |= SURVEY_INFO_IN_USE;
++
++		return 0;
++	}
++
++	return -ENOENT;
++}
+diff --git a/survey.h b/survey.h
+new file mode 100644
+index 0000000..1d60b9d
+--- /dev/null
++++ b/survey.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
++/* Copyright(c) 2026  Realtek Corporation
++ */
++
++#ifndef __RTW_SURVEY_H_
++#define __RTW_SURVEY_H_
++
++#include "main.h"
++
++/* Measurement windows must complete within mac80211's software-scan
++ * dwell (~30ms on active channels, ~110ms on passive ones), otherwise
++ * the result is not ready when the scan hops away and is discarded.
++ */
++#define RTW_SURVEY_SCAN_PERIOD_US		20000
++#define RTW_SURVEY_SCAN_PASSIVE_PERIOD_US	90000
++/* window sampled on the operating channel once per watchdog tick */
++#define RTW_SURVEY_OP_PERIOD_US			100000
++
++int rtw_survey_init(struct rtw_dev *rtwdev);
++void rtw_survey_harvest(struct rtw_dev *rtwdev);
++void rtw_survey_retune(struct rtw_dev *rtwdev);
++void rtw_survey_scan_start(struct rtw_dev *rtwdev);
++void rtw_survey_scan_arm(struct rtw_dev *rtwdev);
++void rtw_survey_watchdog(struct rtw_dev *rtwdev);
++void rtw_survey_disarm(struct rtw_dev *rtwdev);
++int rtw_survey_get(struct rtw_dev *rtwdev, int idx,
++		   struct survey_info *survey);
++
++#endif

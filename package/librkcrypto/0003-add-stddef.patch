@@ -1,0 +1,13 @@
+Index: librkcrypto-62795797b3aa3b3e9a6c32672a0c4d3d0f44c78a/include/rkcrypto_mem.h
+===================================================================
+--- librkcrypto-62795797b3aa3b3e9a6c32672a0c4d3d0f44c78a.orig/include/rkcrypto_mem.h
++++ librkcrypto-62795797b3aa3b3e9a6c32672a0c4d3d0f44c78a/include/rkcrypto_mem.h
+@@ -5,6 +5,8 @@
+ #ifndef __RKCRYPTO_MEM_H__
+ #define __RKCRYPTO_MEM_H__
+ 
++#include <stddef.h>
++
+ typedef struct {
+ 	void		*vaddr;
+ 	int		dma_fd;

@@ -1,0 +1,17 @@
+# leafkvm/leafkvm:sdk — leafkvm/leafkvm:dev populated with the cross-toolchain
+# at /work/output/host produced by the release-dev workflow's LLM dev build
+# (kvm_rv1126b_defconfig + board/leafkvm/llm-dev.fragment). No br-external
+# or buildroot sources
+# in the runner image.
+#
+# In buildroot's own output, staging/ is just a symlink to
+# host/<triple>/sysroot/. We recreate that symlink so consumers using
+# BUILDROOT_STAGING_DIR=/work/output/staging (e.g. leafkvm-rs's .envrc for
+# Skia / pkg-config / bindgen --sysroot) see the same path layout without
+# duplicating ~GB of sysroot in the image.
+#
+# Build context MUST contain a top-level host/ directory.
+
+FROM leafkvm/leafkvm:dev
+COPY --chown=1000:1000 host /work/output/host
+RUN ln -s host/aarch64-buildroot-linux-gnu/sysroot /work/output/staging

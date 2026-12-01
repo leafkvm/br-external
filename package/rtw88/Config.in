@@ -1,0 +1,33 @@
+config BR2_PACKAGE_RTW88
+	bool "rtw88"
+	depends on BR2_LINUX_KERNEL
+	depends on !BR2_PACKAGE_RTL8821CS_WIFI
+	help
+	  Mainline rtw88 driver for the RTL8821CS, built out of tree from
+	  lwfinger's backport so it can run on 6.1 (in-tree rtw88 gained
+	  SDIO only in 6.5). Two local patches on top add CCX-based
+	  survey/ACS support and SDIO TX aggregation.
+
+	  Builds four modules — rtw_core, rtw_sdio, rtw_8821c and
+	  rtw_8821cs — and nothing for the other 11 chips upstream
+	  supports.
+
+	  Requires in the kernel config:
+	    CONFIG_CFG80211=y
+	    CONFIG_MAC80211=y
+	    CONFIG_MMC=y
+	    CONFIG_MODULES=y
+
+	  Firmware is not installed by this package. rtw_8821c requests
+	  rtw88/rtw8821c_fw.bin, which the rootfs overlay supplies at
+	  /usr/lib/firmware/rtw88/rtw8821c_fw.bin.
+
+	  Replaces rtl8821cs-wifi rather than coexisting with it: both
+	  bind SDIO 024C:C821, and this one goes through mac80211 instead
+	  of carrying its own 802.11 stack.
+
+comment "rtw88 needs a Linux kernel to be built"
+	depends on !BR2_LINUX_KERNEL
+
+comment "rtw88 conflicts with rtl8821cs-wifi (same SDIO ID)"
+	depends on BR2_PACKAGE_RTL8821CS_WIFI
