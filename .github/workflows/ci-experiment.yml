@@ -1,0 +1,69 @@
+name: GitHub-hosted firmware build
+
+on:
+  push:
+    branches: [ci-experiment]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_IMAGE: leafkvm/leafkvm:base
+  BUILDROOT_REF: '2026.02.3'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare disk space and build directories
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$RUNNER_TOOL_CACHE"
+          mkdir -p "$RUNNER_TEMP/firmware"/{buildroot,output,variants,dl}
+          df -h "$RUNNER_TEMP"
+
+      - name: Build both production firmware variants
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e BR2_DL_DIR=/work/dl \
+            -e BUILDROOT_REF \
+            -v "$GITHUB_WORKSPACE":/work/br-external:ro \
+            -v "$RUNNER_TEMP/firmware":/work \
+            -w /work/buildroot \
+            "$BUILD_IMAGE" \
+            bash -eu -o pipefail -c '
+              git clone --depth 1 -b "$BUILDROOT_REF" https://github.com/buildroot/buildroot.git .
+              ./utils/update-rust 1.98.1
+              bash /work/br-external/scripts/build-variants.sh /work/output /work/variants
+            '
+
+      - name: Save Buildroot logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-logs
+          path: ${{ runner.temp }}/firmware/variants/*/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save firmware images and resolved configs
+        uses: actions/upload-artifact@v4
+        with:
+          name: leafkvm-firmware
+          path: |
+            ${{ runner.temp }}/firmware/variants/*/rootfs.erofs
+            ${{ runner.temp }}/firmware/variants/*/rootfs.ext4
+            ${{ runner.temp }}/firmware/variants/*/.config
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
