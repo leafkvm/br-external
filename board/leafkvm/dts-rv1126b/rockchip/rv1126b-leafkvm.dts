@@ -1,0 +1,875 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+
+/dts-v1/;
+#include "rv1126b.dtsi"
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/display/media-bus-format.h>
+#include <dt-bindings/display/rockchip_vop.h>
+
+/ {
+	model = "LeafKVM";
+	compatible = "leafkvm", "rockchip,rv1126b";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rootwait snd_soc_core.prealloc_buffer_size_kbytes=16 coherent_pool=32K";
+	};
+
+	aliases {
+		panel0 = &mcu_panel;
+	};
+
+	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc0 0>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		status = "okay";
+
+		volumeup-key {
+			linux,code = <KEY_VOLUMEUP>;
+			label = "volume up";
+			press-threshold-microvolt = <1750>;
+		};
+	};
+
+#define VGA_DET_WINDOW_LOW_UV	350000
+#define VGA_DET_WINDOW_HIGH_UV	550000
+
+	/* "Inserted" while saradc1 ch7 (pad GPIO6_A7) is above LOW and at or below HIGH. */
+	vga-detection {
+		compatible = "adc-switch";
+		io-channels = <&saradc1 7>;
+		io-channel-names = "switch";
+		pinctrl-names = "default";
+		pinctrl-0 = <&saradc1_ch7_pins>;
+		linux,code = <SW_VIDEOOUT_INSERT>;
+		label = "VGA Detection";
+		threshold-microvolt = <VGA_DET_WINDOW_LOW_UV>;
+		threshold-max-microvolt = <VGA_DET_WINDOW_HIGH_UV>;
+		poll-interval = <100>;
+		debounce-count = <3>;
+		status = "okay";
+	};
+
+	poe_status {
+		compatible = "adc-switch";
+		io-channels = <&saradc0 6>;
+		io-channel-names = "switch";
+		linux,code = <SW_LINEIN_INSERT>;
+		label = "PoE Active";
+		threshold-microvolt = <1550000>;
+		poll-interval = <1000>;
+		status = "okay";
+	};
+
+	vcc5v0_sys: vcc5v0-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_sys";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
+
+	vcc5v0_host: vcc5v0-host {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_host";
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio0 RK_PC5 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc5v0_sys>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vcc5v0_host_en>;
+	};
+
+	vdd_cpu: vdd-cpu {
+		compatible = "pwm-regulator";
+		pwms = <&pwm0_8ch_0 0 25000 1>;
+		regulator-name = "vdd_cpu";
+		regulator-init-microvolt = <950000>;
+		regulator-min-microvolt = <800000>;
+		regulator-max-microvolt = <1150000>;
+		regulator-settling-time-up-us = <250>;
+		regulator-always-on;
+		regulator-boot-on;
+		pwm-supply = <&vcc5v0_sys>;
+		status = "okay";
+	};
+
+	vcc_sd: vcc-sd {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sd";
+		/* Preserve the card initialized by the bootloader during probe. */
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vcc3v3_sys>;
+		gpio = <&gpio0 RK_PB0 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		brightness-levels = <0 20 20 21 21 22 22 23
+				     23 24 24 25 25 26 26 27
+				     27 28 28 29 29 30 30 31
+				     31 32 32 33 33 34 34 35
+				     35 36 36 37 37 38 38 39
+				     40 41 42 43 44 45 46 47
+				     48 49 50 51 52 53 54 55
+				     56 57 58 59 60 61 62 63
+				     64 65 66 67 68 69 70 71
+				     72 73 74 75 76 77 78 79
+				     80 81 82 83 84 85 86 87
+				     88 89 90 91 92 93 94 95
+				     96 97 98 99 100 101 102 103
+				     104 105 106 107 108 109 110 111
+				     112 113 114 115 116 117 118 119
+				     120 121 122 123 124 125 126 127
+				     128 129 130 131 132 133 134 135
+				     136 137 138 139 140 141 142 143
+				     144 145 146 147 148 149 150 151
+				     152 153 154 155 156 157 158 159
+				     160 161 162 163 164 165 166 167
+				     168 169 170 171 172 173 174 175
+				     176 177 178 179 180 181 182 183
+				     184 185 186 187 188 189 190 191
+				     192 193 194 195 196 197 198 199
+				     200 201 202 203 204 205 206 207
+				     208 209 210 211 212 213 214 215
+				     216 217 218 219 220 221 222 223
+				     224 225 226 227 228 229 230 231
+				     232 233 234 235 236 237 238 239
+				     240 241 242 243 244 245 246 247
+				     248 249 250 251 252 253 254 255>;
+		default-brightness-level = <200>;
+		pwms = <&pwm2_8ch_5 0 25000 0>;
+	};
+
+	sdio_pwrseq: sdio-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_enable_h>;
+		post-power-on-delay-ms = <300>;
+		reset-gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_LOW>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		status = "okay";
+
+		led@0 {
+			gpios = <&gpio6 RK_PC2 GPIO_ACTIVE_HIGH>;
+			label = "net-led";
+			default-status = "off";
+		};
+
+		led@1 {
+			gpios = <&gpio0 RK_PD1 GPIO_ACTIVE_HIGH>;
+			label = "user-led";
+			linux,default-trigger = "heartbeat";
+		};
+
+		led@2 {
+			gpios = <&gpio0 RK_PC6 GPIO_ACTIVE_HIGH>;
+			label = "hdmi-aux-pwr";
+			default-status = "off";
+		};
+	};
+
+	dummy_codec: dummy-codec {
+		status = "okay";
+		compatible = "rockchip,dummy-codec";
+		#sound-dai-cells = <0>;
+	};
+
+	hdmiin-sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,name = "leafkvm,hdmiin";
+		simple-audio-card,bitclock-master = <&dailink0_master>;
+		simple-audio-card,frame-master = <&dailink0_master>;
+		status = "okay";
+
+		simple-audio-card,cpu {
+			sound-dai = <&sai1>;
+		};
+
+		dailink0_master: simple-audio-card,codec {
+			sound-dai = <&dummy_codec>;
+		};
+	};
+
+	vdiv_hdmi_5v: hd_5v {
+		compatible = "voltage-divider";
+		io-channels = <&saradc0 4>;
+		output-ohms = <51000>;
+		full-ohms = <151000>;
+		#io-channel-cells = <0>;
+	};
+
+	vdiv_supply: voltage-divider-supply {
+		compatible = "voltage-divider";
+		io-channels = <&saradc0 5>;
+		output-ohms = <20000>;
+		full-ohms = <76000>;
+		#io-channel-cells = <0>;
+	};
+
+	iin_usb1 {
+		compatible = "current-sense-amplifier";
+		io-channels = <&saradc1 5>;
+
+		sense-resistor-micro-ohms = <1000>;
+		sense-gain-mult = <181>;
+	};
+
+	iin_usb2 {
+		compatible = "current-sense-amplifier";
+		io-channels = <&saradc1 6>;
+
+		sense-resistor-micro-ohms = <1000>;
+		sense-gain-mult = <181>;
+	};
+
+	secure_otp: secure-otp {
+		compatible = "rockchip,secure-otp";
+		rockchip,otp-size = <32>;
+	};
+};
+
+&sai1 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&sai1m1_lrck_pins
+		     &sai1m1_sclk_pins
+		     &sai1m1_sdi_pins>;
+};
+
+&sai1m1_sdi_pins {
+	// Relief pop sound from hdvideo2csi chip.
+	rockchip,pins = <4 RK_PA6 2 &pcfg_pull_up>;
+};
+
+&pwm2_8ch_5 {
+	status = "okay";
+};
+
+&pwm0_8ch_0 {
+	status = "okay";
+};
+
+&cpu0 {
+	cpu-supply = <&vdd_cpu>;
+};
+
+&i2c0 {
+	status = "okay";
+
+	rk801: rk801@27 {
+		compatible = "rockchip,rk801";
+		status = "okay";
+		reg = <0x27>;
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PC0 IRQ_TYPE_LEVEL_LOW>;
+		pwrctrl-gpios = <&gpio0 RK_PC1 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default", "pmic-reset";
+		pinctrl-0 = <&pmic_int>;
+		pinctrl-1 = <&soc_pwrctrl_reset>;
+		rockchip,system-power-controller;
+		wakeup-source;
+
+		vcc1-supply = <&vcc5v0_sys>;
+		vcc2-supply = <&vcc5v0_sys>;
+		vcc3-supply = <&vcc5v0_sys>;
+		vcc4-supply = <&vcc5v0_sys>;
+		vcc5-supply = <&vcc3v3_sys>;
+		vcc6-supply = <&vcc3v3_sys>;
+		vcc7-supply = <&vcc3v3_sys>;
+
+		regulators {
+			vdd_npu: DCDC_REG1 {
+				regulator-name = "vdd_npu";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1500000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <950000>;
+				};
+			};
+
+			vcc3v3_sys: DCDC_REG2 {
+				regulator-name = "vcc3v3_sys";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-on-in-suspend;
+					regulator-suspend-microvolt = <3300000>;
+				};
+			};
+
+			vcc_ddr: DCDC_REG3 {
+				regulator-name = "vcc_ddr";
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-on-in-suspend;
+				};
+			};
+
+			vdd_logic: DCDC_REG4 {
+				regulator-name = "vdd_logic";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1500000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <900000>;
+				};
+			};
+
+			vccio_sd: LDO_REG1 {
+				regulator-name = "vccio_sd";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <3300000>;
+				};
+			};
+
+			vcc_1v8: LDO_REG2 {
+				regulator-name = "vcc_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <1800000>;
+				};
+			};
+
+			vcc_3v3: SWITCH_REG {
+				regulator-name = "vcc_3v3";
+				regulator-boot-on;
+				regulator-always-on;
+
+				regulator-state-mem {
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <3300000>;
+				};
+			};
+		};
+	};
+};
+
+&i2c1 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1m2_pins>;
+	clock-frequency = <100000>;
+
+	video@2b {
+		compatible = "leafkvm,video-reg-access";
+		reg = <0x2b>;
+		reset-gpios = <&gpio4 RK_PB0 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_clk0_pins>;
+		clocks = <&cru CLK_MIPI0_OUT2IO>;
+	};
+};
+
+&csi2_dphy1_hw {
+	compatible = "rockchip,rv1126b-csi-dphy";
+	clocks = <&cru PCLK_CSIPHY1>;
+	clock-names = "pclk";
+	resets = <&cru SRST_PRESETN_CSIPHY1>;
+	reset-names = "apb";
+	rockchip,grf = <&grf>;
+	rockchip,continuous-clock;
+	#phy-cells = <0>;
+	status = "okay";
+};
+
+&mipi2_csi2_hw {
+	status = "disabled";
+};
+
+&rkcif {
+	/delete-property/ clock-names;
+	/delete-property/ interrupt-names;
+	/delete-property/ rockchip,grf;
+	compatible = "leafkvm,rv1126b-vicap";
+	reg = <0x21d10000 0xf00>, <0x21c20000 0x10000>;
+	reg-names = "vicap", "csihost";
+	interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_HIGH>;
+	clocks = <&cru ACLK_VICAP>, <&cru HCLK_VICAP>,
+		 <&cru DCLK_VICAP>, <&cru ISP0CLK_VICAP>,
+		 <&cru PCLK_CSI2HOST2>, <&cru DCLK_CSI2HOST2>;
+	resets = <&cru SRST_ARESETN_VICAP>, <&cru SRST_HRESETN_VICAP>,
+		 <&cru SRST_DRESETN_VICAP>, <&cru SRST_ISP0RESETN_VICAP>,
+		 <&cru SRST_PRESETN_CSI2HOST2>;
+	reset-names = "a", "h", "d", "isp0", "csihost";
+	iommus = <&rkcif_mmu>;
+	phys = <&csi2_dphy1_hw>;
+	phy-names = "dphy";
+	leafkvm,data-lanes = <4>;
+	status = "okay";
+};
+
+&rkcif_mmu {
+	status = "okay";
+};
+
+&sdmmc0 {
+	max-frequency = <200000000>;
+	no-sdio;
+	no-mmc;
+	bus-width = <4>;
+	cap-mmc-highspeed;
+	cap-sd-highspeed;
+	disable-wp;
+	sd-uhs-sdr104;
+	vmmc-supply = <&vcc_sd>;
+	vqmmc-supply = <&vccio_sd>;
+	status = "okay";
+};
+
+&i2c2 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2m1_pins>;
+
+	tp@38 {
+		status = "okay";
+		compatible = "hyn,cst128a";
+		reg = <0x38>;
+		reset-gpios = <&gpio5 RK_PC6 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&gpio5>;
+		interrupts = <RK_PD6 IRQ_TYPE_LEVEL_LOW>;
+		touchscreen-inverted-x;
+	};
+};
+
+&display_subsystem {
+	status = "okay";
+};
+
+&rgb {
+	status = "okay";
+	rockchip,data-sync-bypass;
+	pinctrl-names = "default";
+	pinctrl-0 = <&mcu_rgb3x8_rgb2x8_m0_pins>;
+
+	mcu_panel: mcu-panel {
+		/* The bootloader adds boot-panel-initialized after panel setup. */
+		boot-panel-compatible = "st7789-rgb666-v1";
+		/* Adopt an awake RGB666 panel, restoring Linux's portrait window. */
+		panel-handoff-sequence = [
+			00 00 01 36
+			01 00 01 00
+			00 00 01 2a
+			01 00 01 00
+			01 00 01 00
+			01 00 01 00
+			01 00 01 ef
+			00 00 01 2b
+			01 00 01 00
+			01 00 01 00
+			01 00 01 01
+			01 00 01 3f
+			00 00 01 2c
+		];
+		bus-format = <MEDIA_BUS_FMT_RGB888_3X8>;
+		backlight = <&backlight>;
+		te-gpios = <&gpio5 RK_PB5 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio5 RK_PC7 GPIO_ACTIVE_LOW>;
+		reset-value = <0>;
+		reset-delay-ms = <10>;
+		prepare-delay-ms = <20>;
+		unprepare-delay-ms = <20>;
+		disable-delay-ms = <20>;
+		width-mm = <49>;
+		height-mm = <36>;
+
+		panel-init-sequence = [
+				       //type delay num val1 val2 val3
+				       00 78 01 11
+				       00 00 01 36
+				       01 00 01 00
+				       00 00 01 3a
+				       01 00 01 06
+				       00 00 01 b2
+				       01 00 01 0c
+				       01 00 01 0c
+				       01 00 01 00
+				       01 00 01 33
+				       01 00 01 33
+				       00 00 01 b7
+				       01 00 01 56
+				       00 00 01 bb
+				       01 00 01 20
+				       00 00 01 c0
+				       01 00 01 2c
+				       00 00 01 c2
+				       01 00 01 01
+				       00 00 01 c3
+				       01 00 01 0f
+				       00 00 01 c4
+				       01 00 01 20
+				       00 00 01 c6
+				       01 00 01 0f
+				       00 00 01 d0
+				       01 00 01 a4
+				       01 00 01 a1
+				       00 00 01 d6
+				       01 00 01 a1
+				       00 00 01 35
+				       01 00 01 00
+				       00 00 01 e0
+				       01 00 01 f0
+				       01 00 01 00
+				       01 00 01 06
+				       01 00 01 06
+				       01 00 01 07
+				       01 00 01 05
+				       01 00 01 30
+				       01 00 01 44
+				       01 00 01 48
+				       01 00 01 38
+				       01 00 01 11
+				       01 00 01 10
+				       01 00 01 2e
+				       01 00 01 34
+				       00 00 01 e1
+				       01 00 01 f0
+				       01 00 01 0a
+				       01 00 01 0e
+				       01 00 01 0d
+				       01 00 01 0b
+				       01 00 01 27
+				       01 00 01 2f
+				       01 00 01 44
+				       01 00 01 47
+				       01 00 01 35
+				       01 00 01 12
+				       01 00 01 12
+				       01 00 01 2c
+				       01 00 01 32
+				       00 00 01 21
+				       00 00 01 29
+				       00 00 01 2c];
+
+		panel-exit-sequence = [
+				       //type delay num val1 val2 val3
+				       00 0a 01 28
+				       00 78 01 10];
+
+		display-timings {
+			native-mode = <&d240c2422v0_timing>;
+
+			d240c2422v0_timing: timing0 {
+				clock-frequency = <6000000>;
+				hactive = <240>;
+				vactive = <320>;
+				hback-porch = <10>;
+				hfront-porch = <5>;
+				vback-porch = <2>;
+				vfront-porch = <1>;
+				hsync-len = <10>;
+				vsync-len = <2>;
+				hsync-active = <0>;
+				vsync-active = <0>;
+				de-active = <0>;
+				pixelclk-active = <1>;
+			};
+		};
+
+		port {
+			panel_in_rgb: endpoint {
+				remote-endpoint = <&rgb_out_panel>;
+			};
+		};
+	};
+
+	ports {
+		rgb_out: port@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			rgb_out_panel: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&panel_in_rgb>;
+			};
+		};
+	};
+};
+
+&rgb_in_vop {
+	status = "okay";
+};
+
+&route_rgb {
+	status = "okay";
+};
+
+&vop {
+	status = "okay";
+
+	mcu-timing {
+		mcu-pix-total = <6>;
+		mcu-cs-pst = <3>;
+		mcu-cs-pend = <6>;
+		mcu-rw-pst = <2>;
+		mcu-rw-pend = <5>;
+		mcu-hold-mode = <0>; // default set to 0
+	};
+};
+
+&vop_mmu {
+	status = "okay";
+};
+
+&pinctrl {
+	pmic {
+		pmic_int: pmic-int {
+			rockchip,pins = <0 RK_PC0 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+
+		soc_pwrctrl_reset: soc-pwrctrl-reset {
+			rockchip,pins = <0 RK_PC1 RK_FUNC_GPIO &pcfg_output_high>;
+		};
+	};
+
+	saradc1 {
+		saradc1_ch7_pins: saradc1-ch7-pins {
+			rockchip,pins = <6 RK_PA7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	sdio-pwrseq {
+		wifi_enable_h: wifi-enable-h {
+			rockchip,pins = <3 RK_PB2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	usb {
+		vcc5v0_host_en: vcc5v0-host-en {
+			rockchip,pins = <0 RK_PC5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+&usb2phy {
+	status = "okay";
+};
+
+&usb2phy_host {
+	status = "okay";
+	phy-supply = <&vcc5v0_host>;
+};
+
+&usb2phy_otg {
+	rockchip,dis-u2-susphy;
+	status = "okay";
+};
+
+&usb_host_ehci {
+	status = "okay";
+};
+
+&usb_host_ohci {
+	status = "okay";
+};
+
+&usb_drd_dwc3 {
+	status = "okay";
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb2phy_otg>;
+	phy-names = "usb2-phy";
+	snps,dis_u2_susphy_quirk;
+	snps,usb2-lpm-disable;
+};
+
+&rknpu {
+	rknpu-supply = <&vdd_npu>;
+	status = "okay";
+};
+
+&rknpu_mmu {
+	status = "okay";
+};
+
+&rtc {
+	rockchip,rtc-suspend-bypass;
+	status = "okay";
+};
+
+&fiq_debugger {
+	rockchip,baudrate = <115200>;
+	status = "okay";
+};
+
+&uart2 {
+	// for bluetooth
+	status = "okay";
+	pinctrl-names = "default";
+	dma-names = "tx", "rx";
+	pinctrl-0 = <&uart2m0_xfer_pins &uart2m0_ctsn_pins>;
+};
+
+&saradc0 {
+	status = "okay";
+	vref-supply = <&vcc_1v8>;
+};
+
+&saradc1 {
+	status = "okay";
+	vref-supply = <&vcc_1v8>;
+};
+
+&tsadc {
+	/*
+	 * The SoC dtsi has no resets for the tsadc, so the probe inherits the
+	 * block as the boot chain left it (the bootloader runs it in auto
+	 * mode). In ~10 % of boots it arrives stuck: the phy's eoc (GRF
+	 * TSADC_STATUS0 bit 18) stays 1, DATA0 stays 0 (0 degC) for the whole
+	 * uptime. Only a reset of the controller (SRST_[P]RESETN_TSADC) clears
+	 * it; re-probing without one does not. The probe pulses these after
+	 * stopping auto mode, before phy_init.
+	 */
+	resets = <&cru SRST_RESETN_TSADC>, <&cru SRST_PRESETN_TSADC>,
+		 <&cru SRST_RESETN_TSADC_PHYCTRL>;
+	reset-names = "tsadc", "tsadc-apb", "tsadc-phy";
+	status = "okay";
+};
+
+&sdmmc1 {
+	/* Run the Wi-Fi power-on sequence in the rescan worker. */
+	no-prescan-powerup;
+	max-frequency = <100000000>;
+	no-sd;
+	no-mmc;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	mmc-pwrseq = <&sdio_pwrseq>;
+	non-removable;
+	sd-uhs-sdr104;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc1_clk_pins &sdmmc1_cmd_pins &sdmmc1_bus4_pins>;
+	status = "okay";
+	vqmmc = <&vcc_1v8>;
+};
+
+&gmac {
+	phy-mode = "rmii";
+	clock_in_out = "input";
+	phy-handle = <&rmii_phy>;
+	status = "okay";
+};
+
+&mdio {
+	rmii_phy: ethernet-phy@2 {
+		compatible = "ethernet-phy-id0680.8101", "ethernet-phy-ieee802.3-c22";
+		reg = <2>;
+		rockchip,macphy = <&macphy>;
+		clocks = <&cru CLK_MACPHY>, <&cru PCLK_MACPHY>;
+		clock-names = "clk", "pclk";
+		clock-frequency = <24000000>;
+		resets = <&cru SRST_RESETN_MACPHY>;
+		nvmem-cells = <&macphy_txamp>, <&macphy_adc_offset>;
+		nvmem-cell-names = "txamp", "adc_offset";
+		phy-is-integrated;
+	};
+};
+
+/* This bootloader hands over the panel, without a reserved DRM logo buffer. */
+&drm_logo {
+	status = "disabled";
+};
+
+&display_subsystem {
+	/delete-property/ logo-memory-region;
+};
+
+&rga2_core0 {
+	status = "okay";
+};
+
+&rga2_core0_mmu {
+	status = "okay";
+};
+
+&rng {
+	// If without this, systemd-resolved will take a long time (approx 3s) at "SSL_CTX_new"
+	status = "okay";
+};
+
+&otp {
+	status = "okay";
+};
+
+&crypto {
+	status = "okay";
+};
+
+&rkvenc {
+	status = "okay";
+	venc-supply = <&vdd_logic>;
+};
+
+&rkvenc_mmu {
+	status = "okay";
+};
+
+&rkdvbm {
+	status = "okay";
+};
+
+&mpp_srv {
+	status = "okay";
+};
+
+&mpp_vcodec {
+	status = "okay";
+};
+
+&optee {
+	status = "okay";
+};
+
+&wdt {
+	timeout-sec = <5>;
+	status = "okay";
+};

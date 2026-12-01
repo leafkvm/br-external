@@ -1,0 +1,6 @@
+[Unit]
+Description=LeafKVM Factory Reset
+DefaultDependencies=no
+Requires=leafkvm-factory-reset.service
+After=leafkvm-factory-reset.service
+AllowIsolate=yes

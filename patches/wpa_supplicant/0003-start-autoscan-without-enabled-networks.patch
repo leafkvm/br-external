@@ -1,0 +1,30 @@
+Subject: [PATCH] autoscan: request the first scan without enabled networks
+
+Normal startup scanning is skipped when there are no enabled networks.
+However, autoscan is initialized without requesting a scan, so it never
+receives the scan results that schedule subsequent scans. This leaves a
+fresh device with no saved networks idle until a manual scan is requested.
+
+Request an initial scan when starting autoscan without enabled networks.
+Keep the existing startup scan path when enabled networks are present.
+The autoscan initialization guards keep repeated state transitions from
+restarting an already active scan cycle.
+
+Upstream: Not submitted
+
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -908,7 +908,12 @@
+ 
+ static void wpa_supplicant_start_autoscan(struct wpa_supplicant *wpa_s)
+ {
+-	if (autoscan_init(wpa_s, 0))
++	/*
++	 * Without enabled networks, normal scanning does not request the first
++	 * scan. Bootstrap autoscan so scan results can drive subsequent scans.
++	 */
++	if (autoscan_init(wpa_s,
++			  !wpa_supplicant_enabled_networks(wpa_s)))
+ 		wpa_dbg(wpa_s, MSG_DEBUG, "Failed to initialize autoscan");
+ }
+ 

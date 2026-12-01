@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runtime factory reset: stamp the LEAFKVMUSERDATAMAGIC marker on the userdata
+# partition and reboot. Nothing is wiped here; /usr/libexec/userdata-prepare
+# sees the marker on the next boot and formats the partition. Runs from
+# leafkvm-factory-reset.service after umount.target, so the partition is
+# already unmounted. Always reboots, since final.target is a dead end.
+set -u
+
+DEV=/dev/disk/by-partlabel/userdata
+MAGIC='LEAFKVMUSERDATAMAGIC'
+MAGIC_LEN=${#MAGIC}
+
+# Same placement as the SPL and leaflash: magic at the very start and the very
+# end of the partition. Writing over the first bytes leaves the ext4 superblock
+# (at 1 KiB) intact, so a marker that goes unnoticed costs nothing.
+mark() {
+    size=$(blockdev --getsize64 "$DEV") || return 1
+    tail_off=$((size - MAGIC_LEN))
+    printf '%s' "$MAGIC" |
+        dd of="$DEV" bs=1 count="$MAGIC_LEN" conv=notrunc,fsync status=none || return 1
+    printf '%s' "$MAGIC" |
+        dd of="$DEV" bs=1 count="$MAGIC_LEN" seek="$tail_off" conv=notrunc,fsync status=none || return 1
+    [ "$(dd if="$DEV" bs="$MAGIC_LEN" count=1 status=none)" = "$MAGIC" ] &&
+        [ "$(dd if="$DEV" bs=1 count="$MAGIC_LEN" skip="$tail_off" status=none)" = "$MAGIC" ]
+}
+
+echo "factory-reset: marking $DEV for formatting on next boot"
+if [ ! -b "$DEV" ]; then
+    echo "factory-reset: $DEV is not a block device, nothing to reset" >&2
+elif mark; then
+    echo "factory-reset: marker written"
+else
+    echo "factory-reset: failed to write marker, userdata will NOT be wiped" >&2
+fi
+
+echo "factory-reset: rebooting"
+sync
+exec /sbin/reboot -f

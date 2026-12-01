@@ -1,0 +1,24 @@
+[Unit]
+Description=LeafKVM GUI
+DefaultDependencies=no
+StartLimitIntervalSec=0
+# DRM is registered by the kernel before init. Input uses devtmpfs/sysfs
+# and handles later devices, so udev can start alongside the GUI.
+Wants=systemd-udevd.service
+# Keep the same process and DRM owner when boot enters emergency/rescue.
+IgnoreOnIsolate=yes
+# DefaultDependencies=no also removes the normal shutdown relationship.
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+ExecStart=/usr/bin/leafkvm-gui
+Type=simple
+Restart=on-failure
+RestartSec=500ms
+TimeoutStopSec=5
+Environment=SLINT_FONT_PATH=/usr/share/fonts
+Environment=TMPDIR=/run
+
+[Install]
+WantedBy=sysinit.target emergency.target rescue.target

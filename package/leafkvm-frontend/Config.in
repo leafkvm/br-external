@@ -1,0 +1,3 @@
+config BR2_PACKAGE_LEAFKVM_FRONTEND
+        bool "LeafKVM Frontend"
+        select BR2_PACKAGE_HOST_NODEJS

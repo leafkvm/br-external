@@ -1,0 +1,50 @@
+#!/bin/sh
+# The one place that formats the userdata partition.
+#
+# Detect the LEAFKVMUSERDATAMAGIC marker at the first and last 20 bytes of the
+# userdata partition. It is stamped by `leaflash --userdata-magic`, by the SPL
+# "Clear userdata" action and by /usr/libexec/factory-reset (a runtime factory
+# reset does nothing but stamp it and reboot). If both markers match, format
+# the partition so the normal userdata.mount succeeds and boot continues. Otherwise leave the partition alone and let
+# userdata.mount fail through to emergency.target. The partition is
+# already sized for the medium at production time, so no resizing happens here.
+#
+set -eu
+
+DEV=/dev/disk/by-partlabel/userdata
+MAGIC='LEAFKVMUSERDATAMAGIC'
+MAGIC_LEN=${#MAGIC}
+
+if [ ! -b "$DEV" ]; then
+    echo "userdata-prepare: $DEV is not a block device, skipping" >&2
+    exit 0
+fi
+
+size=$(blockdev --getsize64 "$DEV")
+tail_off=$((size - MAGIC_LEN))
+
+expected=$(mktemp)
+head_buf=$(mktemp)
+tail_buf=$(mktemp)
+
+cleanup() {
+    rm -f "$expected" "$head_buf" "$tail_buf"
+}
+trap cleanup EXIT
+
+printf '%s' "$MAGIC" >"$expected"
+dd if="$DEV" of="$head_buf" bs="$MAGIC_LEN" count=1 status=none
+dd if="$DEV" of="$tail_buf" bs=1 count="$MAGIC_LEN" skip="$tail_off" status=none
+
+if ! cmp -s "$head_buf" "$expected" || ! cmp -s "$tail_buf" "$expected"; then
+    exit 0
+fi
+
+echo "userdata-prepare: factory-fresh magic detected on $DEV" >&2
+
+# Expose the operation as service status, independently of any observer.
+systemd-notify --status="Formatting userdata" || true
+echo "userdata-prepare: formatting $DEV" >&2
+mkfs.ext4 -F -L userdata "$DEV"
+systemd-notify --status="Userdata ready" || true
+echo "userdata-prepare: format complete, continuing boot" >&2

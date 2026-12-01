@@ -1,0 +1,12 @@
+[Unit]
+Description=LeafKVM factory reset (mark userdata for formatting and reboot)
+DefaultDependencies=no
+Requires=umount.target final.target
+After=umount.target final.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/factory-reset
+RemainAfterExit=no
+StandardOutput=file:/dev/kmsg
+StandardError=file:/dev/kmsg

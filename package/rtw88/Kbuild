@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Module selection for the rtw88 backport tree.
+#
+# kbuild prefers a Kbuild over a Makefile in an external module directory, so
+# this file shadows upstream's Makefile. Including that Makefile keeps every
+# <mod>-objs list, the ccflags-y and the CONFIG_PM / CONFIG_MMC / CONFIG_PCI
+# conditionals owned upstream; the only thing narrowed here is which modules
+# actually get linked. Upstream otherwise builds all 26 of them (12 chips x
+# 4 buses), which is several minutes of compile and ~40 MB of .ko for a board
+# that has exactly one Realtek part on SDIO.
+#
+# RTL8821CS needs:
+#   rtw_core    shared driver core (mac80211 ops, coex, fw, phy, ...)
+#   rtw_sdio    SDIO bus glue
+#   rtw_8821c   8821C chip support + PHY tables
+#   rtw_8821cs  8821C-on-SDIO probe stub, alias sdio:c*v024CdC821*
+#
+# Add a chip or bus here and its objects come along automatically.
+
+include $(src)/Makefile
+
+obj-m := rtw_core.o rtw_sdio.o rtw_8821c.o rtw_8821cs.o

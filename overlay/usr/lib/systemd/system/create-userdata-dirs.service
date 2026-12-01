@@ -1,0 +1,14 @@
+[Unit]
+Description=Create directories in /userdata
+After=userdata.mount
+Requires=userdata.mount
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p /userdata/root-home; mkdir -p /userdata/leafkvm; mkdir -p /userdata/dropbear; mkdir -p /userdata/networkd-config; mkdir -p /userdata/timesyncd-config; mkdir -p /userdata/wlan-config; mkdir -p /userdata/tailscale/bin; mkdir -p /userdata/tailscale/state'
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=local-fs.target
+RequiredBy=dropbear.service

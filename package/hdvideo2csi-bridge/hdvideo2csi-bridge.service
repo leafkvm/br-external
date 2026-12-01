@@ -1,0 +1,11 @@
+[Unit]
+Description=Video Input to CSI bridge
+Requires=dev-leafkvm\x2d1\x2d002b\x2d2102.device
+After=dev-leafkvm\x2d1\x2d002b\x2d2102.device dbus.service
+
+[Service]
+Type=dbus
+BusName=org.leafkvm.Bridge
+ExecStart=/usr/bin/hd2csi /dev/leafkvm-1-002b-2102
+Restart=on-failure
+RestartSec=5

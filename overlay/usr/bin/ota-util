@@ -1,0 +1,166 @@
+#!/bin/sh
+
+# Output starting with ! is for machine-readable output
+# Output not starting with ! is for human-readable output
+
+# The next boot will choose a partition with "LegacyBIOSBootable" attribute
+
+set -e
+
+ROOTDEV=$(findmnt -o SOURCE -n /)
+
+LSBLK_OUTPUT_CUR=$(lsblk -o PARTLABEL,PKNAME,PARTN -n $ROOTDEV)
+PARTLABEL_CUR=$(echo "$LSBLK_OUTPUT_CUR" | awk '{print $1}')
+PKNAME=$(echo "$LSBLK_OUTPUT_CUR" | awk '{print $2}')
+PARTN_CUR=$(echo "$LSBLK_OUTPUT_CUR" | awk '{print $3}')
+
+echo "Current rootfs device is $ROOTDEV (no.$PARTN_CUR), label is $PARTLABEL_CUR"
+echo "!ROOTDEV=$ROOTDEV"
+echo "!PARTLABEL_CUR=$PARTLABEL_CUR"
+echo "!PKNAME=$PKNAME"
+echo "!PARTN_CUR=$PARTN_CUR"
+
+LSBLK_OUTPUT_PARENT=$(lsblk -o PATH -n --filter "KNAME==\"${PKNAME}\"")
+PATH_PARENT=$(echo "$LSBLK_OUTPUT_PARENT" | awk '{print $1}')
+
+echo "Parent device is $PATH_PARENT"
+echo "!PATH_PARENT=$PATH_PARENT"
+
+ATTRS_CUR=$(sfdisk --part-attrs $PATH_PARENT $PARTN_CUR)
+echo "Flags for current rootfs: \"$ATTRS_CUR\""
+echo "!ATTRS_CUR=$ATTRS_CUR"
+
+if [ "$PARTLABEL_CUR" = "rootfs_a" ]; then
+    PARTLABEL_NEW="rootfs_b"
+elif [ "$PARTLABEL_CUR" = "rootfs_b" ]; then
+    PARTLABEL_NEW="rootfs_a"
+else
+    echo "Error: PARTLABEL is not rootfs_a or rootfs_b"
+    exit 1
+fi
+
+LSBLK_OUTPUT_NEW=$(lsblk -o PARTN,PATH -n --filter "PARTLABEL==\"${PARTLABEL_NEW}\" && PKNAME==\"${PKNAME}\"")
+PARTN_NEW=$(echo "$LSBLK_OUTPUT_NEW" | awk '{print $1}')
+PATH_NEW=$(echo "$LSBLK_OUTPUT_NEW" | awk '{print $2}')
+
+echo "New rootfs label is $PARTLABEL_NEW, device is $PATH_NEW (no.$PARTN_NEW)"
+echo "!PATH_NEW=$PATH_NEW"
+echo "!PARTN_NEW=$PARTN_NEW"
+echo "!PARTLABEL_NEW=$PARTLABEL_NEW"
+
+ATTRS_NEW=$(sfdisk --part-attrs $PATH_PARENT $PARTN_NEW)
+echo "Flags for new rootfs: \"$ATTRS_NEW\""
+echo "!ATTRS_NEW=$ATTRS_NEW"
+
+OP=$1
+if [ "$OP" = "write" ]; then
+    NEW_IMAGE_FILE=$2
+    if [ -z "$NEW_IMAGE_FILE" ]; then
+        echo "Error: new image file is not provided"
+        exit 1
+    fi
+
+    # A previous update may already have selected the other slot for boot.
+    # Restore the running slot first, then deselect the target before touching
+    # its contents. If either operation fails, set -e prevents the write.
+    echo "Restoring $ROOTDEV as bootable before writing"
+    sfdisk --no-tell-kernel --part-attrs "$PATH_PARENT" "$PARTN_CUR" "LegacyBIOSBootable"
+    sfdisk --no-tell-kernel --part-attrs "$PATH_PARENT" "$PARTN_NEW" ""
+
+    echo "Writing $NEW_IMAGE_FILE to $PATH_NEW"
+
+    # use dd to write the new image file to the new rootfs device
+    # busybox dd may not support status=progress, so we omit it
+    dd if=$NEW_IMAGE_FILE of=$PATH_NEW bs=1M conv=fsync
+
+    udevadm settle
+
+    blockdev --flushbufs $PATH_NEW
+
+    # detect LABEL and FSTYPE for the new rootfs device
+    LSBLK_OUTPUT_NEW=$(lsblk -o LABEL,FSTYPE -n $PATH_NEW)
+    LABEL_NEW=$(echo "$LSBLK_OUTPUT_NEW" | awk '{print $1}')
+    FSTYPE_NEW=$(echo "$LSBLK_OUTPUT_NEW" | awk '{print $2}')
+
+    echo "!LABEL_NEW=$LABEL_NEW"
+    echo "!FSTYPE_NEW=$FSTYPE_NEW"
+
+    # Check the "lks-XXXX-YYYY" prefix (XXXX is the
+    # hardware version in hex, product id and major, minor excluded; YYYY
+    # is the four-digit software version in decimal). Any tag, or none, is allowed.
+    if echo "$LABEL_NEW" | grep -E '^lks-[0-9a-fA-F]{4}-[0-9]{4}' >/dev/null; then
+        echo "Valid label for new rootfs: $LABEL_NEW"
+    else
+        echo "Invalid label for new rootfs: $LABEL_NEW"
+        exit 1
+    fi
+
+    # Check if the hardware version the image was built for matches this
+    # device. The device's own version comes from OTP via
+    # get-system-version, never from a rootfs label. A mismatch, or a
+    # device whose version cannot be read (unprovisioned or corrupt OTP),
+    # needs IGNORE_HW_MISMATCH=1 to proceed. The software version is
+    # deliberately not compared: downgrades and reinstalls are allowed.
+    HW_LABEL_IMAGE=$(echo "$LABEL_NEW" | cut -d- -f2 | tr 'A-F' 'a-f')
+    HW_LABEL_CUR=$(get-system-version 2>/dev/null | sed -n 's/^HW_LABEL=//p' || true)
+    echo "!HW_LABEL_IMAGE=$HW_LABEL_IMAGE"
+    echo "!HW_LABEL_CUR=$HW_LABEL_CUR"
+    if [ -z "$HW_LABEL_CUR" ]; then
+        if [ "$IGNORE_HW_MISMATCH" = "1" ]; then
+            echo "Warning: hardware version of this device is unknown; IGNORE_HW_MISMATCH is set to 1, continuing"
+        else
+            echo "Error: hardware version of this device is unknown, set IGNORE_HW_MISMATCH=1 to update anyway"
+            exit 1
+        fi
+    elif [ "$HW_LABEL_IMAGE" = "$HW_LABEL_CUR" ]; then
+        echo "Image hardware version $HW_LABEL_IMAGE matches this device"
+    elif [ "$IGNORE_HW_MISMATCH" = "1" ]; then
+        echo "Warning: image is for hardware $HW_LABEL_IMAGE, this device is $HW_LABEL_CUR; IGNORE_HW_MISMATCH is set to 1, continuing"
+    else
+        echo "Error: image is for hardware $HW_LABEL_IMAGE, this device is $HW_LABEL_CUR"
+        exit 1
+    fi
+
+    # FSTYPE_NEW can be ext4 or erofs
+    # if FSTYPE is ext4, do something; if FSTYPE is erofs, do something else; if none of the above, exit 1
+    if [ "$FSTYPE_NEW" = "ext4" ]; then
+        echo "FSTYPE is ext4, running fsck"
+        fsck.ext4 -f -E discard -v -n $PATH_NEW
+    elif [ "$FSTYPE_NEW" = "erofs" ]; then
+        echo "FSTYPE is erofs, running fsck"
+        fsck.erofs --extract -d 5 $PATH_NEW
+    else
+        echo "Invalid fstype for new rootfs: $FSTYPE_NEW"
+        exit 1
+    fi
+
+    # if NO_SWITCH_AB environment is set to "1", skip switching bootable partition
+    if [ "$NO_SWITCH_AB" = "1" ]; then
+        echo "NO_SWITCH_AB is set to 1, skipping switching bootable partition"
+        exit 0
+    fi
+
+    trap 'echo "Be patient"' INT TERM
+
+    echo "Marking $PATH_NEW as bootable"
+    # Mark the newly written rootfs as bootable
+    sfdisk --no-tell-kernel --part-attrs $PATH_PARENT $PARTN_NEW "LegacyBIOSBootable"
+
+    echo "Marking $ROOTDEV as non-bootable"
+    # Mark the current rootfs as non-bootable
+    sfdisk --no-tell-kernel --part-attrs $PATH_PARENT $PARTN_CUR ""
+
+    echo "Done"
+elif [ "$OP" = "cancel" ]; then
+    echo "Cancelling update"
+
+    trap 'echo "Be patient"' INT TERM
+
+    echo "Marking $ROOTDEV as bootable"
+    # Mark the current rootfs as bootable
+    sfdisk --no-tell-kernel --part-attrs $PATH_PARENT $PARTN_CUR "LegacyBIOSBootable"
+
+    echo "Marking $PATH_NEW as non-bootable"
+    # Mark the new rootfs as non-bootable
+    sfdisk --no-tell-kernel --part-attrs $PATH_PARENT $PARTN_NEW ""
+fi

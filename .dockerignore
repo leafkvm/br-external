@@ -1,0 +1,11 @@
+.git
+.github
+br-dl
+buildroot-out
+buildroot-output
+.idea
+.vscode
+*.swp
+*.swo
+output
+Dockerfile.sdk

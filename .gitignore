@@ -1,0 +1,4 @@
+output
+.claude
+scripts/.venv/
+__pycache__/

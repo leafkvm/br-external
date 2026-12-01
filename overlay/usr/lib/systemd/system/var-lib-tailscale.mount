@@ -1,0 +1,13 @@
+[Unit]
+Description=Bind mount Tailscale state directory
+After=create-userdata-dirs.service
+Requires=create-userdata-dirs.service
+Before=tailscaled.service
+
+[Mount]
+What=/userdata/tailscale/state
+Options=bind
+
+[Install]
+WantedBy=local-fs.target
+WantedBy=tailscaled.service

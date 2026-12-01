@@ -1,0 +1,27 @@
+#!/bin/sh
+
+# Ensure the directory exists before trying to write to it
+cd /sys/class/leds/net-led || { echo "LED path not found"; exit 1; }
+
+case "$1" in
+    on)
+        # Actions for turning on net led
+        echo netdev > trigger
+        echo end0 > device_name
+        echo 1 > tx
+        echo 1 > rx
+        echo 1 > link
+        ;;
+        
+    off)
+        # Actions for turning off net led
+        echo none > trigger
+        echo 0 > brightness
+        ;;
+        
+    *)
+        # Default case if argument is missing or incorrect
+        echo "Usage: $0 {on|off}"
+        exit 1
+        ;;
+esac

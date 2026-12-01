@@ -1,0 +1,17 @@
+LITTLEFS_FUSE_SITE = https://github.com/littlefs-project/littlefs-fuse
+LITTLEFS_FUSE_SITE_METHOD = git
+LITTLEFS_FUSE_VERSION = 423fc8262965b02995fc891cf1eb6b94b281a07c
+LITTLEFS_FUSE_LICENSE = BSD-3-Clause
+LITTLEFS_FUSE_LICENSE_FILES = LICENSE.md
+LITTLEFS_FUSE_DEPENDENCIES = libfuse
+
+define LITTLEFS_FUSE_BUILD_CMDS
+	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) \
+		CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS)"
+endef
+
+define LITTLEFS_FUSE_INSTALL_TARGET_CMDS
+	$(INSTALL) -D -m 0755 $(@D)/lfs $(TARGET_DIR)/usr/bin/lfs
+endef
+
+$(eval $(generic-package))

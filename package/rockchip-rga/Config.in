@@ -1,0 +1,3 @@
+config BR2_PACKAGE_ROCKCHIP_RGA
+        bool "Rockchip RGA"
+        depends on BR2_INSTALL_LIBSTDCPP

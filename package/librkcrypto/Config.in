@@ -1,0 +1,2 @@
+config BR2_PACKAGE_LIBRKCRYPTO
+        bool "librkcrypto"

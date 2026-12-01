@@ -1,0 +1,15 @@
+[Unit]
+Description=Bind mount systemd networkd configuration
+After=create-userdata-dirs.service
+Requires=create-userdata-dirs.service
+Before=systemd-networkd.service
+
+[Mount]
+What=/userdata/networkd-config
+Where=/etc/systemd/network
+Type=none
+Options=bind
+
+[Install]
+WantedBy=local-fs.target
+WantedBy=systemd-networkd.service

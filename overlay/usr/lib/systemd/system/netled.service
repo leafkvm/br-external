@@ -1,0 +1,15 @@
+[Unit]
+Description=Network LED Init
+BindsTo=sys-subsystem-net-devices-end0.device
+After=network.target sys-subsystem-net-devices-end0.device
+ConditionPathExists=!/userdata/netled.off
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/netled-ctl on
+ExecStop=/usr/bin/netled-ctl off
+TimeoutSec=5s
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

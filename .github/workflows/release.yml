@@ -1,0 +1,204 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      # Release tags only: rel-YYYY, where YYYY is the 4-digit version that
+      # ends up in BR2_TARGET_ROOTFS_EXT2_LABEL (lks-0002-YYYYVV).
+      - 'rel-[0-9][0-9][0-9][0-9]'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag/release name (defaults to manual-<UTC timestamp>)'
+        required: false
+        default: ''
+
+env:
+  IMAGE: leafkvm/leafkvm:base
+  # Also in release-dev.yml, with the Rust version below.
+  BUILDROOT_REF: '2026.02.3'
+
+permissions:
+  contents: read
+
+# Serialize releases on the shared build runner.
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: [server17-ci1]
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      runner_name: ${{ runner.name }}
+      oss_images_dir: ${{ steps.package.outputs.oss_images_dir }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="manual-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+          # Version digits for the rootfs label (lks-0002-YYYYVV). Only rel-YYYY
+          # tags carry a version; manual runs fall back to 0000, matching the
+          # value checked into the defconfigs.
+          case "$tag" in
+            rel-[0-9][0-9][0-9][0-9]) version="${tag#rel-}" ;;
+            rel-*) echo 'Expected rel-XXXX tag' >&2; exit 1 ;;
+            *)                        version="0000" ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag (rootfs version $version)"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set rootfs label from version
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -eu
+          cfg=configs/kvm_rv1126b_defconfig
+          # Keep the model/major bytes already encoded in the label.
+          grep -Eq '^BR2_TARGET_ROOTFS_EXT2_LABEL="lks-[0-9a-fA-F]{4}-[0-9]{4}[a-z]{2}"$' "$cfg"
+          sed -i -E "s|^(BR2_TARGET_ROOTFS_EXT2_LABEL=\"lks-[0-9a-fA-F]{4}-)[0-9]{4}([a-z]{2}\")$|\1${VERSION}\2|" "$cfg"
+          grep -n '^BR2_TARGET_ROOTFS_EXT2_LABEL=' "$cfg"
+
+      - name: Pull build image
+        run: docker pull "$IMAGE"
+
+      - name: Prepare build directories
+        run: |
+          rm -rf "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/output" "$RUNNER_TEMP/variants"
+          mkdir -p "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/output" "$RUNNER_TEMP/variants"
+
+      - name: Build both production variants with shared dependencies
+        run: |
+          docker run --rm \
+            --user 1000:1000 \
+            -e HOME=/tmp \
+            -e BR2_DL_DIR=/mnt/br-dl \
+            -e BUILDROOT_REF \
+            -v "$GITHUB_WORKSPACE":/work/br-external \
+            -v "$RUNNER_TEMP/buildroot":/work/buildroot \
+            -v "$RUNNER_TEMP/output":/work/output \
+            -v "$RUNNER_TEMP/variants":/work/variants \
+            -v /mnt/br-dl:/mnt/br-dl \
+            -w /work/buildroot \
+            "$IMAGE" \
+            bash -eu -o pipefail -c '
+              git clone --depth 1 -b "$BUILDROOT_REF" https://github.com/buildroot/buildroot.git .
+              ./utils/update-rust 1.98.1
+              bash /work/br-external/scripts/build-variants.sh /work/output /work/variants
+            '
+
+      - name: Save Buildroot logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-production-logs
+          path: ${{ runner.temp }}/variants/*/build.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      - name: Keep both variants for OSS publication
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          # RUNNER_TEMP is cleared between jobs. Preserve images and the actual
+          # resolved configs outside it until OSS upload succeeds.
+          if [[ "$RELEASE_TAG" =~ ^rel-[0-9]{4}$ ]]; then
+            oss_images_dir="$RUNNER_TOOL_CACHE/leafkvm-br-external/oss-images/$GITHUB_REPOSITORY_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+            for variant in se ne; do
+              mkdir -p "$oss_images_dir/$variant"
+              for file in rootfs.erofs rootfs.ext4 .config; do
+                cp "$RUNNER_TEMP/variants/$variant/$file" "$oss_images_dir/$variant/$file"
+              done
+            done
+            echo "oss_images_dir=$oss_images_dir" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cleanup build outputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/output" "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/variants"
+
+  upload_oss:
+    name: Upload OSS images
+    needs: build
+    if: startsWith(needs.build.outputs.tag, 'rel-')
+    runs-on: [server17-ci1]
+    env:
+      OSS_IMAGES_DIR: ${{ needs.build.outputs.oss_images_dir }}
+    steps:
+      - name: Check local build images
+        env:
+          BUILD_RUNNER_NAME: ${{ needs.build.outputs.runner_name }}
+        run: |
+          set -eu
+          if [ "$RUNNER_NAME" != "$BUILD_RUNNER_NAME" ]; then
+            echo 'OSS upload must run on the same runner as the build' >&2
+            exit 1
+          fi
+          for variant in se ne; do
+            for file in rootfs.erofs rootfs.ext4 .config; do
+              test -s "$OSS_IMAGES_DIR/$variant/$file" || { echo "Missing local build file: $variant/$file" >&2; exit 1; }
+            done
+          done
+
+      - name: Validate OSS configuration
+        env:
+          OSS_REGION: ${{ vars.OSS_REGION }}
+          OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -eu
+          : "${OSS_REGION:?Set repository variable OSS_REGION}"
+          : "${OSS_BUCKET:?Set repository variable OSS_BUCKET}"
+          : "${OSS_ACCESS_KEY_ID:?Set repository secret OSS_ACCESS_KEY_ID}"
+          : "${OSS_ACCESS_KEY_SECRET:?Set repository secret OSS_ACCESS_KEY_SECRET}"
+
+      - name: Checkout upload scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python for OSS publishing
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Publish paired production firmware to OSS
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          OSS_REGION: ${{ vars.OSS_REGION }}
+          OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          # Outside the checkout and RUNNER_TEMP: reused across self-hosted runs.
+          LEAFKVM_TOOLS_VENV: ${{ runner.tool_cache }}/leafkvm-br-external/.venv
+        run: |
+          set -eu
+          bash scripts/setup-venv.sh
+          "$LEAFKVM_TOOLS_VENV/bin/python" scripts/upload-release.py \
+            --tag "$RELEASE_TAG" --images-dir "$OSS_IMAGES_DIR"
+
+      - name: Cleanup uploaded images
+        if: success()
+        run: rm -rf -- "$OSS_IMAGES_DIR"

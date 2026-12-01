@@ -1,0 +1,247 @@
+name: Dev and SDK Build
+
+# Manual SDK build. GitHub Release publication is disabled; production firmware
+# is released only through OSS. The rootfs label stays at version 0000.
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag/release name (defaults to the selected tag, else manual-<UTC timestamp>)'
+        required: false
+        default: ''
+
+env:
+  IMAGE: leafkvm/leafkvm:base
+  SDK_IMAGE_REPO: leafkvm/leafkvm
+  SDK_IMAGE_TAG: sdk
+  RELEASE_REPO: Leafkvm/br-external
+  # Also in release.yml, with the Rust version below.
+  BUILDROOT_REF: '2026.02.3'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: [station-ci-linux1]
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          TAG_INPUT: ${{ github.event.inputs.tag_name }}
+        run: |
+          if [ -n "$TAG_INPUT" ]; then
+            tag="$TAG_INPUT"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="manual-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pull build image
+        run: docker pull "$IMAGE"
+
+      - name: Prepare build directories
+        run: |
+          rm -rf "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/output" "$RUNNER_TEMP/artifacts"
+          mkdir -p "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/output" "$RUNNER_TEMP/artifacts"
+
+      - name: Build dev config (kvm_rv1126b_defconfig + llm-dev.fragment)
+        run: |
+          docker run --rm \
+            --user 1000:1000 \
+            -e HOME=/tmp \
+            -e BR2_DL_DIR=/mnt/br-dl \
+            -e BUILDROOT_REF \
+            -v "$GITHUB_WORKSPACE":/work/br-external \
+            -v "$RUNNER_TEMP/buildroot":/work/buildroot \
+            -v "$RUNNER_TEMP/output":/work/output \
+            -v /mnt/br-dl:/mnt/br-dl \
+            -w /work/buildroot \
+            "$IMAGE" \
+            bash -eu -o pipefail -c '
+              git clone --depth 1 -b "$BUILDROOT_REF" https://github.com/buildroot/buildroot.git .
+              ./utils/update-rust 1.98.1
+              # LLM dev config = standard defconfig + board/leafkvm/llm-dev.fragment.
+              # -m: only merge, do not run make; -O: write to /work/output/.config.
+              fragment=/work/br-external/board/leafkvm/llm-dev.fragment
+              make BR2_EXTERNAL=/work/br-external O=/work/output kvm_rv1126b_defconfig
+              support/kconfig/merge_config.sh -m -O /work/output /work/output/.config "$fragment"
+              make O=/work/output olddefconfig
+              # olddefconfig silently drops options whose Kconfig deps are
+              # unmet; fail here rather than ship an image missing a tool.
+              missing=$(grep -v "^#" "$fragment" | grep -v "^[[:space:]]*$" \
+                | while IFS= read -r l; do grep -qxF -- "$l" /work/output/.config || echo "  $l"; done)
+              if [ -n "$missing" ]; then
+                echo "llm-dev.fragment options dropped by olddefconfig:" >&2
+                echo "$missing" >&2
+                exit 1
+              fi
+              # Buildroot filters package/stage messages and saves the full log.
+              ./utils/brmake O=/work/output
+            '
+
+      - name: Save Buildroot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-dev-log
+          path: ${{ runner.temp }}/buildroot/br.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      - name: Package dev images and SDK
+        run: |
+          set -eu
+          # Stage the SDK tarball layout on the runner side so cp -al
+          # hardlinks reliably (same underlying FS as $RUNNER_TEMP/output —
+          # avoids any cross-bind-mount link(2) ambiguity inside docker).
+          # Tar root contains:
+          #   output/host/...
+          #   output/staging -> host/aarch64-buildroot-linux-gnu/sysroot
+          stage="$RUNNER_TEMP/sdk-tar-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/output"
+          cp -al "$RUNNER_TEMP/output/host" "$stage/output/host"
+          ln -s host/aarch64-buildroot-linux-gnu/sysroot "$stage/output/staging"
+
+          docker run --rm \
+            --user 1000:1000 \
+            -v "$RUNNER_TEMP/output":/work/output:ro \
+            -v "$stage":/work/sdk-stage:ro \
+            -v "$RUNNER_TEMP/artifacts":/work/artifacts \
+            -w /work/output \
+            "$IMAGE" \
+            bash -euxc '
+              cp images/rootfs.erofs /work/artifacts/dev.erofs
+              zstd -f -T0 -o /work/artifacts/dev.ext4.zstd  images/rootfs.ext4
+              tar -C /work/sdk-stage -cf - output \
+                | zstd -f -T0 -o /work/artifacts/dev-sdk.tar.zstd
+              ls -lh /work/artifacts
+            '
+          rm -rf "$stage"
+
+      - name: Split oversized artifacts and write release notes
+        if: ${{ false }} # GitHub Release publication is disabled.
+        id: prep
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/artifacts"
+          # GitHub release-asset hard limit is 2 GiB; only split when needed.
+          threshold=$((2 * 1024 * 1024 * 1024))
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Automated build from \`${GITHUB_SHA}\`."
+            echo
+            echo "## Artifacts"
+            echo
+          } > "$notes"
+
+          split_lines=""
+          for f in "$artifacts"/*; do
+            name=$(basename "$f")
+            label=""
+            case "$name" in
+              dev.erofs)           label="LLM dev build, erofs rootfs (already compressed)";;
+              dev.ext4.zstd)       label="LLM dev build, ext4 rootfs (zstd)";;
+              dev-sdk.tar.zstd)    label="LLM dev SDK = /work/output/host only (zstd tarball)";;
+              *)                   label="$name";;
+            esac
+            size=$(stat -c %s "$f")
+            if [ "$size" -ge "$threshold" ]; then
+              echo "$name is $size bytes (>= 2 GiB) — splitting into 1500 MiB chunks"
+              ( cd "$artifacts" && split -b 1500M -a 2 "$name" "${name}.part-" )
+              rm -f "$f"
+              echo "- \`${name}.part-*\` — $label (split because the single file would exceed the 2 GiB release-asset limit)" >> "$notes"
+              split_lines="$split_lines $name"
+            else
+              echo "- \`$name\` — $label" >> "$notes"
+            fi
+          done
+          ls -lh "$artifacts"
+
+          {
+            echo
+            echo "## Reassemble & decompress"
+            echo
+            echo '```sh'
+            echo "# Single-file artifacts:"
+            echo "zstd -d dev.ext4.zstd -o dev.ext4"
+            echo "tar -I zstd -xf dev-sdk.tar.zstd     # extracts output/"
+            if [ -n "$split_lines" ]; then
+              echo
+              echo "# Split artifacts — first reassemble:"
+              for n in $split_lines; do
+                case "$n" in
+                  dev-sdk.tar.zstd) echo "cat ${n}.part-* | tar -I zstd -xf -";;
+                  *)                base="${n%.zstd}"; echo "cat ${n}.part-* | zstd -d -o ${base}";;
+                esac
+              done
+            fi
+            echo '```'
+          } >> "$notes"
+
+          echo "notes_path=$notes" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to release
+        if: ${{ false }} # GitHub Release publication is disabled.
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: ${{ steps.tag.outputs.tag }}
+          body_path: ${{ steps.prep.outputs.notes_path }}
+          # The release may already hold the standard build's notes.
+          append_body: true
+          repository: Leafkvm/br-external
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/artifacts/dev.erofs
+            ${{ runner.temp }}/artifacts/dev.ext4.zstd*
+            ${{ runner.temp }}/artifacts/dev-sdk.tar.zstd*
+
+      - name: Build and push leafkvm/leafkvm:sdk
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          user="${DOCKERHUB_USERNAME:-leafkvm}"
+          # set +x so the trace doesn't echo `echo "$DOCKERHUB_TOKEN" | ...`
+          set +x
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$user" --password-stdin
+          set -x
+
+          # Assemble a minimal build context: the Dockerfile plus host/ from
+          # the dev build. cp -al hardlink-clones so we don't duplicate the
+          # multi-GB toolchain. staging/ is created inside the image as a
+          # symlink (see Dockerfile.sdk).
+          ctx="$RUNNER_TEMP/sdk-context"
+          rm -rf "$ctx"
+          mkdir -p "$ctx"
+          cp "$GITHUB_WORKSPACE/Dockerfile.sdk" "$ctx/Dockerfile"
+          cp -al "$RUNNER_TEMP/output/host" "$ctx/host"
+
+          DOCKER_BUILDKIT=1 docker build \
+            -t "${SDK_IMAGE_REPO}:${SDK_IMAGE_TAG}" \
+            -t "${SDK_IMAGE_REPO}:${SDK_IMAGE_TAG}-${RELEASE_TAG}" \
+            "$ctx"
+
+          docker push "${SDK_IMAGE_REPO}:${SDK_IMAGE_TAG}"
+          docker push "${SDK_IMAGE_REPO}:${SDK_IMAGE_TAG}-${RELEASE_TAG}"
+          docker logout || true
+          rm -rf "$ctx"
+
+      - name: Cleanup build artifacts
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/output" "$RUNNER_TEMP/buildroot" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/sdk-context" "$RUNNER_TEMP/sdk-tar-stage"
+          docker logout 2>/dev/null || true
