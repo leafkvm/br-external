@@ -1,0 +1,28 @@
+name: Hosted Ubuntu disk probe
+on:
+  push:
+    branches: [ci-experiment-disk]
+permissions:
+  contents: read
+jobs:
+  disk:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - name: Record disk capacity
+        run: |
+          {
+            lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+            df -hT / "$RUNNER_TEMP" /mnt
+            docker info --format 'Docker root directory: {{.DockerRootDir}}'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          layout=$(lsblk -dn -o NAME,SIZE,TYPE | awk '$3 == "disk" {printf "%s=%s ",$1,$2}')
+          for path in / /mnt; do
+            info=$(df -h --output=source,size,avail,target "$path" | tail -n 1 | xargs)
+            echo "::notice title=Hosted disk capacity::$path: $info. Block devices: $layout"
+          done
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc "$RUNNER_TOOL_CACHE"
+          info=$(df -h --output=source,size,avail,target "$RUNNER_TEMP" | tail -n 1 | xargs)
+          echo "::notice title=Space after runner cleanup::$info"
