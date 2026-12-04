@@ -3,8 +3,9 @@ name: Dev and SDK Build
 # Builds the LLM dev image (kvm_rv1126b_defconfig + llm-dev.fragment) and its
 # SDK on the same triggers as release.yml, independently of it so the slower
 # dev build never delays the production release. Only a pushed rel-YYYY tag
-# publishes: the dev files are attached to the tag's GitHub Release, whose
-# notes release.yml writes, and the SDK image is pushed to Docker Hub.
+# publishes: the SDK tarball is attached to the tag's GitHub Release, whose
+# notes release.yml writes, and the SDK image is pushed to Docker Hub. The dev
+# rootfs images are not published: they include on-board storage emulation.
 # ci-experiment pushes and manual runs only build.
 on:
   push:
@@ -185,7 +186,7 @@ jobs:
           retention-days: 7
           overwrite: true
 
-      - name: Package dev images and SDK
+      - name: Package SDK
         run: |
           set -eu
           # Stage the SDK tarball layout on the runner side so cp -al
@@ -210,8 +211,6 @@ jobs:
             -w /work/output \
             "$BUILD_IMAGE" \
             bash -euxc '
-              cp images/rootfs.erofs /work/artifacts/dev.erofs
-              zstd -f -T0 -o /work/artifacts/dev.ext4.zstd  images/rootfs.ext4
               tar -C /work/sdk-stage --owner=1000 --group=1000 --numeric-owner -cf - output \
                 | zstd -f -T0 -o /work/artifacts/dev-sdk.tar.zstd
               ls -lh /work/artifacts
@@ -236,20 +235,6 @@ jobs:
           done
           ls -lh "$artifacts"
 
-      - name: Save dev images
-        uses: actions/upload-artifact@v4
-        with:
-          name: leafkvm-dev
-          path: |
-            ${{ env.BUILD_DIR }}/artifacts/dev.erofs*
-            ${{ env.BUILD_DIR }}/artifacts/dev.ext4.zstd*
-          if-no-files-found: error
-          retention-days: 7
-          # Already compressed (erofs, zstd).
-          compression-level: 0
-          overwrite: true
-
-      # Separate from the images so publish_sdk downloads only the SDK.
       - name: Save SDK tarball
         uses: actions/upload-artifact@v4
         with:
@@ -274,12 +259,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download dev images
-        uses: actions/download-artifact@v4
-        with:
-          name: leafkvm-dev
-          path: ${{ runner.temp }}/release-files
-
       - name: Download SDK tarball
         uses: actions/download-artifact@v4
         with:
@@ -294,10 +273,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           fail_on_unmatched_files: true
-          # Each glob matches either the file or its .part-* pieces.
+          # Matches either the file or its .part-* pieces.
           files: |
-            ${{ runner.temp }}/release-files/dev.erofs*
-            ${{ runner.temp }}/release-files/dev.ext4.zstd*
             ${{ runner.temp }}/release-files/dev-sdk.tar.zstd*
 
   publish_sdk:

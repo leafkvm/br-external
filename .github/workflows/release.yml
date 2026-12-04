@@ -1,9 +1,9 @@
 name: Release Build
 
-# Production firmware (se/ne). Only a pushed rel-YYYY tag publishes: the
-# images go to OSS and to the tag's GitHub Release, whose notes this workflow
-# writes. release-dev.yml builds the dev image and SDK on the same triggers and
-# attaches them to the same release. ci-experiment pushes and manual runs only
+# Production firmware (se/ne). Only a pushed rel-YYYY tag publishes: both
+# variants go to OSS, and only ne goes to the tag's GitHub Release, whose notes
+# this workflow writes. release-dev.yml builds the SDK on the same triggers and
+# attaches it to the same release. ci-experiment pushes and manual runs only
 # build.
 on:
   push:
@@ -257,44 +257,35 @@ jobs:
           src="$RUNNER_TEMP/variants"
           dst="$RUNNER_TEMP/release-files"
           mkdir -p "$dst"
+          # Only the ne variant is public: se (on-board storage emulation)
+          # goes out through OSS and the prod server's variant policy only.
           # Images only: the resolved .config files are not published.
-          for variant in se ne; do
-            cp "$src/$variant/rootfs.erofs" "$dst/$variant.erofs"
-            zstd -f -T0 -o "$dst/$variant.ext4.zstd" "$src/$variant/rootfs.ext4"
-          done
+          cp "$src/ne/rootfs.erofs" "$dst/ne.erofs"
+          zstd -f -T0 -o "$dst/ne.ext4.zstd" "$src/ne/rootfs.ext4"
           ls -lh "$dst"
 
-          # These notes cover the dev files too: release-dev.yml uploads them
-          # to this release without a body of its own.
+          # These notes cover the SDK too: release-dev.yml uploads it to this
+          # release without a body of its own.
           {
             printf "Automated build from \`%s\`.\n\n" "$GITHUB_SHA"
             cat <<'EOF'
           ## Production firmware
 
-          Two variants that differ only in on-board storage emulation
-          (`BR2_LEAFKVM_ONBOARD_STORAGE_EMULATION`):
+          The `ne` variant: on-board storage emulation disabled, so virtual
+          media mounts remote (HTTP) images only.
 
-          - `se`: enabled. Virtual media can also present disk images kept in
-            the device's own file store, and create blank ones.
-          - `ne`: disabled. Virtual media mounts remote (HTTP) images only.
+          - `ne.erofs`: erofs rootfs (already compressed)
+          - `ne.ext4.zstd`: ext4 rootfs (zstd)
 
-          Assets:
+          ## SDK
 
-          - `se.erofs`, `ne.erofs`: erofs rootfs (already compressed)
-          - `se.ext4.zstd`, `ne.ext4.zstd`: ext4 rootfs (zstd)
+          The cross toolchain and sysroot from the LLM dev build
+          (`kvm_rv1126b_defconfig` + `board/leafkvm/llm-dev.fragment`). The
+          "Dev and SDK Build" workflow builds it from the same tag and
+          attaches it when it finishes, usually after the firmware above
+          appears:
 
-          ## LLM dev image and SDK
-
-          The `se` configuration plus `board/leafkvm/llm-dev.fragment`: extra
-          shell, debugging, networking and Python tools for working on the
-          device over ssh. The "Dev and SDK Build" workflow builds them from
-          the same tag and attaches them when it finishes, usually after the
-          production files above appear:
-
-          - `dev.erofs`: dev rootfs, erofs (already compressed)
-          - `dev.ext4.zstd`: dev rootfs, ext4 (zstd)
-          - `dev-sdk.tar.zstd`: SDK, the dev build's `output/host` as a zstd
-            tarball
+          - `dev-sdk.tar.zstd`: the dev build's `output/host` as a zstd tarball
 
           A file over 2 GiB is attached as `name.part-aa`, `name.part-ab`, ...
           instead; join the pieces with `cat name.part-* > name` first.
@@ -304,8 +295,7 @@ jobs:
           ## Decompress
 
           ```sh
-          zstd -d se.ext4.zstd -o se.ext4    # likewise ne.ext4.zstd
-          zstd -d dev.ext4.zstd -o dev.ext4
+          zstd -d ne.ext4.zstd -o ne.ext4
           tar -I zstd -xf dev-sdk.tar.zstd    # extracts output/
           ```
           EOF
@@ -320,8 +310,6 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           fail_on_unmatched_files: true
           files: |
-            ${{ runner.temp }}/release-files/se.erofs
-            ${{ runner.temp }}/release-files/se.ext4.zstd
             ${{ runner.temp }}/release-files/ne.erofs
             ${{ runner.temp }}/release-files/ne.ext4.zstd
 
