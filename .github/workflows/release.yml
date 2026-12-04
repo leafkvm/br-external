@@ -1,5 +1,10 @@
 name: Release Build
 
+# Production firmware (se/ne). Only a pushed rel-YYYY tag publishes: the
+# images go to OSS and to the tag's GitHub Release, whose notes this workflow
+# writes. release-dev.yml builds the dev image and SDK on the same triggers and
+# attaches them to the same release. ci-experiment pushes and manual runs only
+# build.
 on:
   push:
     branches: [ci-experiment]
@@ -8,11 +13,6 @@ on:
       # ends up in BR2_TARGET_ROOTFS_EXT2_LABEL (lks-0002-YYYYVV).
       - 'rel-[0-9][0-9][0-9][0-9]'
   workflow_dispatch:
-    inputs:
-      tag_name:
-        description: 'Tag/release name (defaults to manual-<UTC timestamp>)'
-        required: false
-        default: ''
 
 env:
   BUILD_IMAGE: leafkvm/leafkvm:base
@@ -31,31 +31,27 @@ jobs:
     runs-on: ubuntu-24.04
     if: github.event_name != 'push' || !github.event.deleted
     steps:
-      - name: Resolve release tag
+      - name: Resolve rootfs version
         id: tag
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag_name }}
         run: |
           set -eu
+          tag=""
           if [ "$EVENT_NAME" = "push" ]; then
             tag="$REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="manual-$(date -u +%Y%m%d-%H%M%S)"
           fi
           # Version digits for the rootfs label (lks-0002-YYYYVV). Only rel-YYYY
-          # tags carry a version; manual runs fall back to 0000, matching the
-          # value checked into the defconfigs.
+          # tags carry a version; other pushes and manual runs fall back to
+          # 0000, matching the value checked into the defconfigs.
           case "$tag" in
             rel-[0-9][0-9][0-9][0-9]) version="${tag#rel-}" ;;
             rel-*) echo 'Expected rel-XXXX tag' >&2; exit 1 ;;
             *)                        version="0000" ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $tag (rootfs version $version)"
+          echo "Pushed ref: ${tag:-none} (rootfs version $version)"
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -240,3 +236,103 @@ jobs:
           bash scripts/setup-venv.sh
           "$LEAFKVM_TOOLS_VENV/bin/python" scripts/upload-release.py \
             --tag "$RELEASE_TAG" --images-dir "$OSS_IMAGES_DIR"
+
+  upload_release:
+    name: Upload GitHub Release
+    needs: build
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/rel-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download paired firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: leafkvm-firmware
+          path: ${{ runner.temp }}/variants
+
+      - name: Package release assets and write release notes
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/variants"
+          dst="$RUNNER_TEMP/release-files"
+          mkdir -p "$dst"
+          # Images only: the resolved .config files are not published.
+          for variant in se ne; do
+            cp "$src/$variant/rootfs.erofs" "$dst/$variant.erofs"
+            zstd -f -T0 -o "$dst/$variant.ext4.zstd" "$src/$variant/rootfs.ext4"
+          done
+          ls -lh "$dst"
+
+          # These notes cover the dev files too: release-dev.yml uploads them
+          # to this release without a body of its own.
+          {
+            printf "Automated build from \`%s\`.\n\n" "$GITHUB_SHA"
+            cat <<'EOF'
+          ## Production firmware
+
+          Two variants that differ only in on-board storage emulation
+          (`BR2_LEAFKVM_ONBOARD_STORAGE_EMULATION`):
+
+          - `se`: enabled. Virtual media can also present disk images kept in
+            the device's own file store, and create blank ones.
+          - `ne`: disabled. Virtual media mounts remote (HTTP) images only.
+
+          Assets:
+
+          - `se.erofs`, `ne.erofs`: erofs rootfs (already compressed)
+          - `se.ext4.zstd`, `ne.ext4.zstd`: ext4 rootfs (zstd)
+
+          ## LLM dev image and SDK
+
+          The `se` configuration plus `board/leafkvm/llm-dev.fragment`: extra
+          shell, debugging, networking and Python tools for working on the
+          device over ssh. The "Dev and SDK Build" workflow builds them from
+          the same tag and attaches them when it finishes, usually after the
+          production files above appear:
+
+          - `dev.erofs`: dev rootfs, erofs (already compressed)
+          - `dev.ext4.zstd`: dev rootfs, ext4 (zstd)
+          - `dev-sdk.tar.zstd`: SDK, the dev build's `output/host` as a zstd
+            tarball
+
+          A file over 2 GiB is attached as `name.part-aa`, `name.part-ab`, ...
+          instead; join the pieces with `cat name.part-* > name` first.
+          EOF
+            printf "\nThe SDK is also the Docker image \`leafkvm/leafkvm:sdk-%s\`.\n\n" "$GITHUB_REF_NAME"
+            cat <<'EOF'
+          ## Decompress
+
+          ```sh
+          zstd -d se.ext4.zstd -o se.ext4    # likewise ne.ext4.zstd
+          zstd -d dev.ext4.zstd -o dev.ext4
+          tar -I zstd -xf dev-sdk.tar.zstd    # extracts output/
+          ```
+          EOF
+          } > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/release-files/se.erofs
+            ${{ runner.temp }}/release-files/se.ext4.zstd
+            ${{ runner.temp }}/release-files/ne.erofs
+            ${{ runner.temp }}/release-files/ne.ext4.zstd
+
+      # softprops creates a release as a draft, uploads, then publishes it, and
+      # its lookup by tag cannot see drafts. If release-dev.yml's draft for
+      # this tag is still uploading, this job switches to that older draft
+      # and body_path is never applied. Set the notes explicitly so they
+      # survive any finishing order.
+      - name: Set release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

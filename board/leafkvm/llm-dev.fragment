@@ -1,10 +1,9 @@
 # Kconfig fragment for the "LLM dev" image.
 #
 # Merged on top of configs/kvm_rv1126b_defconfig with Buildroot's
-# support/kconfig/merge_config.sh (see README "LLM dev image" and
-# .github/workflows/release.yml). Keep ONLY what differs from the
-# standard image here; everything else is inherited from the standard
-# defconfig so the two never drift apart.
+# support/kconfig/merge_config.sh (see .github/workflows/release-dev.yml).
+# Keep ONLY what differs from the standard image here; everything else is
+# inherited from the standard defconfig so the two never drift apart.
 #
 # The dev image is a strict superset of the standard image plus a lot
 # of extra tooling so an LLM agent can poke at the device over ssh.
