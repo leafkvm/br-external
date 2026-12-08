@@ -8,6 +8,11 @@ HDVIDEO2CSI_BRIDGE_INSTALL_TARGET = YES
 HDVIDEO2CSI_BRIDGE_DEPENDENCIES = dbus
 HDVIDEO2CSI_BRIDGE_CARGO_BUILD_OPTS = --features dbus
 HDVIDEO2CSI_BRIDGE_CARGO_INSTALL_OPTS = --features dbus
+# Keep cargo artifacts in the package build dir even if a user-level cargo
+# config (e.g. build.target-dir in ~/.cargo/config.toml) sets another one.
+HDVIDEO2CSI_BRIDGE_CARGO_ENV = \
+	CARGO_TARGET_DIR=$(@D)/target \
+	CARGO_BUILD_BUILD_DIR=$(@D)/target
 
 define HDVIDEO2CSI_BRIDGE_INSTALL_INIT_SYSTEMD
         $(INSTALL) -D -m 644 $(HDVIDEO2CSI_BRIDGE_PKGDIR)/hdvideo2csi-bridge.service \

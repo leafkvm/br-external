@@ -7,7 +7,16 @@ LEAFKVM_RS_INSTALL_STAGING = NO
 LEAFKVM_RS_INSTALL_TARGET = YES
 LEAFKVM_RS_DEPENDENCIES = rockchip-kmpp rockchip-rga librkcrypto alsa-lib libdrm libevdev systemd dbus host-protobuf host-cargo-about
 
+# Pin cargo's target and build dirs to the package build dir so that a
+# user-level cargo config (e.g. build.target-dir in ~/.cargo/config.toml,
+# which cargo finds by walking up from the build dir) cannot redirect the
+# artifacts that the install commands below expect in $(@D)/target.
+LEAFKVM_RS_CARGO_TARGET_ENV = \
+	CARGO_TARGET_DIR=$(@D)/target \
+	CARGO_BUILD_BUILD_DIR=$(@D)/target
+
 LEAFKVM_RS_CARGO_ENV = \
+	$(LEAFKVM_RS_CARGO_TARGET_ENV) \
 	BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(STAGING_DIR) --gcc-install-dir=$(firstword $(wildcard $(HOST_DIR)/opt/ext-toolchain/lib/gcc/*/*))"
 
 ifeq ($(BR2_LEAFKVM_ONBOARD_STORAGE_EMULATION),y)
@@ -37,6 +46,7 @@ define LEAFKVM_RS_INSTALL_TARGET_CMDS
         $(INSTALL) -D -m 644 $(@D)/crates/slint-drm/LICENSE \
                 $(TARGET_DIR)/usr/share/licenses/leafkvm/LICENSE-slint-drm
         cd $(@D) && $(TARGET_MAKE_ENV) $(PKG_CARGO_ENV) \
+                $(LEAFKVM_RS_CARGO_TARGET_ENV) \
                 CARGO=$(HOST_DIR)/bin/cargo \
                 $(HOST_DIR)/bin/cargo-about generate $(LEAFKVM_RS_PKGDIR)/about.hbs \
                 -c $(LEAFKVM_RS_PKGDIR)/about.toml --offline -o $(@D)/THIRD_PARTY_LICENSES-rust.txt
